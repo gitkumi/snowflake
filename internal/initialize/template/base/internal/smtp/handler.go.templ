@@ -5,17 +5,15 @@ import (
 	"strconv"
 	"strings"
 
+	"{{ .Module }}/internal/html"
+
 	"github.com/gin-gonic/gin"
 )
 
 func handleList(store *DevMailbox) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		emails := store.List()
-		c.Status(http.StatusOK)
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		if err := mailboxList(emails).Render(c.Request.Context(), c.Writer); err != nil {
-			c.String(http.StatusInternalServerError, "failed to render mailbox")
-		}
+		query := c.Query("q")
+		html.Render(c, http.StatusOK, mailboxList(store.Search(query), query))
 	}
 }
 
@@ -34,11 +32,7 @@ func handleShow(store *DevMailbox) gin.HandlerFunc {
 			return
 		}
 
-		c.Status(http.StatusOK)
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		if err := mailboxShow(email).Render(c.Request.Context(), c.Writer); err != nil {
-			c.String(http.StatusInternalServerError, "failed to render email")
-		}
+		html.Render(c, http.StatusOK, mailboxShow(email))
 	}
 }
 
@@ -63,6 +57,7 @@ func handleSend(store *DevMailbox) gin.HandlerFunc {
 			To:      to,
 			Subject: subject,
 			Body:    body,
+			HTML:    c.PostForm("html"),
 		}); err != nil {
 			c.String(http.StatusInternalServerError, "failed to send email")
 			return

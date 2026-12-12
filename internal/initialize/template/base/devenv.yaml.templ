@@ -1,46 +1,19 @@
-{{- define "redis" }}
-  redis:
-    image: redis:7
-    container_name: dev_{{ .Name}}_redis
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 2s
-      timeout: 5s
-      retries: 15
-{{- end }}
-
-{{- define "valkey" }}
-  valkey:
-    image: valkey/valkey:8
-    container_name: dev_{{ .Name}}_valkey
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
-      interval: 2s
-      timeout: 5s
-      retries: 15
-{{- end }}
-
 {{- define "postgres" }}
   db:
-    image: postgres:17
+    image: postgres:18
     container_name: dev_{{ .Name}}_postgres
     restart: unless-stopped
     ports:
-      - "0.0.0.0:5432:5432"
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: {{ .Name }}
     volumes:
-      - postgres_{{ .Name }}_data:/var/lib/postgresql/data
+      - postgres_{{ .Name }}_data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d {{ .Name }}"]
+      # Over TCP: the server that runs during first start listens on a socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d {{ .Name }}"]
       interval: 2s
       timeout: 5s
       retries: 15
@@ -48,11 +21,11 @@
 
 {{- define "mysql" }}
   mysql:
-    image: mysql:8.0
+    image: mysql:9.7
     container_name: dev_{{ .Name}}_mysql
     restart: unless-stopped
     ports:
-      - "3306:3306"
+      - "127.0.0.1:${DB_PORT:-3306}:3306"
     environment:
       MYSQL_ROOT_PASSWORD: mysql
       MYSQL_USER: mysql
@@ -61,7 +34,8 @@
     volumes:
       - mysql_{{ .Name }}_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -pmysql --silent"]
+      # Over TCP: the server that runs during first start listens on a socket only.
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --protocol=tcp -uroot -pmysql --silent"]
       interval: 2s
       timeout: 5s
       retries: 15
@@ -69,11 +43,11 @@
 
 {{- define "mariadb" }}
   mariadb:
-    image: mariadb:11
+    image: mariadb:12.3
     container_name: dev_{{ .Name}}_mariadb
     restart: unless-stopped
     ports:
-      - "3306:3306"
+      - "127.0.0.1:${DB_PORT:-3306}:3306"
     environment:
       MARIADB_ROOT_PASSWORD: mariadb
       MARIADB_USER: mariadb
@@ -89,6 +63,7 @@
 {{- end }}
 
 {{- $volName := "" -}}
+# Ports come from .env and open on this machine only.
 services:
 {{- if eq .Database.String "postgres" }}
 {{ template "postgres" . }}
@@ -101,14 +76,6 @@ services:
 {{- $volName = printf "mariadb_%s_data" .Name }}
 {{- end }}
 
-{{- if eq .KeyValueStore "redis" }}
-{{ template "redis" . }}
-{{- else if eq .KeyValueStore "valkey" }}
-{{ template "valkey" . }}
-{{- end }}
-
-{{- if $volName }}
 volumes:
   {{ $volName }}:
-{{- end }}
 

@@ -5,37 +5,136 @@ Snowflake project.
 ## Setup
 
 ```sh
-make tools.install
+make setup
+make dev
 ```
 
-Note: Be sure to check the docs of each tools.
+Go runs the tools at the versions pinned in `go.tool.mod`{{ if .Templ }}, and templ at the one in `go.mod`{{ end }}. There is nothing else to install{{ if or .HasDevEnv .HasCloud }} but {{ end }}{{ if .HasDevEnv }}{{ .ContainerRuntime.String }} with Compose{{ end }}{{ if and .HasDevEnv .HasCloud }} and {{ end }}{{ if .HasCloud }}tofu{{ end }}.
+
+The settings are in `.env`. Set `ENVIRONMENT` on every server: an app without it counts as development.
+{{- if .HasDatabase }}
+
+## Example
+
+The app starts with a small API for posts:
+
+```sh
+curl localhost:8080/api/posts -d '{"title":"Hello","body":"My first post."}'
+curl localhost:8080/api/posts
+```
+
+The table is in `cmd/app/sql/migrations`, the queries in `cmd/app/sql/queries` and the handlers in `cmd/app/handlers/post_handler.go`. The routes ask for no login, so remove them or add one before you go live.
+{{- end }}
+{{- if or .DevDBDashboard .DevMailboxDashboard .DevStorageDashboard .DevJobsDashboard }}
+
+## Dev pages
+
+They run in development only, and answer only at `localhost`.
+{{ if .DevDBDashboard }}
+- `/dev/db` - Browse the database and run SQL
+{{- end }}
+{{- if .DevMailboxDashboard }}
+- `/dev/mailbox` - Read the email the app sent
+{{- end }}
+{{- if .DevStorageDashboard }}
+- `/dev/storage` - View, upload and delete files
+{{- end }}
+{{- if .DevJobsDashboard }}
+- `/dev/jobs` - See the jobs, retry them or cancel them
+{{- end }}
+{{- end }}
+
+{{- if .HasCloud }}
+
+## Deploy
+
+It runs on Cloud Run. Set `GCP_PROJECT` at the top of the `Makefile`, then log in with `gcloud auth login` and `gcloud auth application-default login`.
+{{- if .SMTP }} Put `smtp_host`, `smtp_from`, `smtp_username` and `smtp_password` in `infra/terraform.tfvars`.{{ end }}
+
+```sh
+make infra.init   # once
+make infra.apply  # once, and when you change infra/
+make deploy       # each release
+```
+{{- if .HasLitestream }}
+
+The database is a file in a bucket. `./start` fetches it, then runs the migrations and the app, and Litestream sends each change back. Only one copy of the app can run, so each release stops it for a moment. Do not run `litestream replicate` on the bucket yourself.
+{{- end }}
+
+Add `DEPLOY_ENV=staging` to use another environment.
+{{- end }}
 
 ## Commands
 
+Run `make` to list them all.
+
 **Project-wide:**
-- `make audit` - Code quality checks
-- `make tidy` - Format and tidy code
-- `make tools.install` - Install required tools
-- `make tools.check` - Check if required tools are installed
+- `make setup` - Get a fresh clone ready to run
+- `make ci` - Run every check CI needs
+- `make audit` - Check modules, format, and code
+- `make tidy` - Tidy go.mod and format the code
+- `make clean` - Delete build and coverage files
+{{- if .HasDockerfile }}
+- `make tools.check` - Check that the container tools are installed
+{{- end }}
+- `make tools.update` - Update the pinned tools
 
 **App:**
-- `make run` - Run the app
-- `make dev` - Run with hot reload (air)
+- `make dev` - Run the app and restart it on save
+- `make run` - Run the app once
 - `make build` - Build the app
-- `make test` - Run tests
+{{- if .HasGenerate }}
+- `make generate` - Generate all Go code
+{{- end }}
 {{- if .Templ }}
-- `make templ` - Generate templ files
+- `make templ` - Generate Go from templ files
 {{- end }}
-{{- if ne .Database.String "none" }}
-- `make sqlc` - Generate sqlc code
-- `make db` - Show migration status
-- `make db.up` - Run database migrations
-- `make db.down` - Rollback last migration
-- `make db.reset` - Reset and re-run all migrations
+{{- if .HasDatabase }}
+- `make sqlc` - Generate Go from SQL queries
 {{- end }}
+
+**Tests:**
+- `make test` - Run the tests
+- `make test.verbose` - Run the tests and print all output
+- `make test.race` - Run the tests with the race detector
+- `make test.coverage` - Run the tests and write coverage.html
+- `make test.watch` - Run the tests again on save
+{{- if .HasDatabase }}
+
+**Database:**
+- `make db` - List the migrations and what has run
+- `make db.up` - Run new migrations
+- `make db.down` - Undo the last migration
+- `make db.reset` - Undo all migrations, then run them again
+- `make db.create` - Create the database
+- `make db.drop` - Drop the database
+{{- end }}
+{{- if .HasDockerfile }}
+
+**Containers:**
 {{- if .HasDevEnv }}
-- `make devenv.up` - Start dev environment containers
-- `make devenv.down` - Stop dev environment containers
+- `make devenv.up` - Start the dev containers
+- `make devenv.down` - Stop the dev containers and keep their data
+- `make devenv.reset` - Remove the dev containers and delete their data
+- `make devenv.logs` - Follow the dev containers' logs
 {{- end }}
-- `make docker.build` - Build Docker image
-- `make docker.run` - Run Docker container
+- `make docker.build` - Build the app's image
+- `make docker.run` - Run the app's image with your .env
+{{- end }}
+{{- if .HasCloud }}
+
+**Cloud:**
+- `make deploy` - Build the app{{ if .HasLitestream }}, try the migrations{{ else if .HasDatabase }}, run the migrations{{ end }} and release it
+- `make cloud.check` - Check that you can deploy from this machine
+
+**Infrastructure:**
+
+These need `tofu`, which Go cannot install for you. The code is in `infra/`.
+
+- `make infra.init` - Turn on the cloud's APIs, create the state bucket and download the providers
+- `make infra.fmt` - Format the infrastructure code
+- `make infra.check` - Check the infrastructure code
+- `make infra.plan` - Show what would change in the infrastructure
+- `make infra.apply` - Change the infrastructure, after you confirm
+- `make infra.destroy` - Delete the infrastructure, after you confirm
+{{- end }}

@@ -1,0 +1,423 @@
+locals {
+  # `make deploy` puts your image in place of this one, which is Google's sample.
+  first_image = "us-docker.pkg.dev/cloudrun/container/hello"
+
+  settings = {
+    ENVIRONMENT = var.environment
+    {{- if .HasDatabaseService }}
+
+    DATABASE_MAX_CONNS = tostring(var.database_max_conns)
+    {{- end }}
+    {{- if .HasLitestream }}
+
+    DATABASE_BUCKET = google_storage_bucket.database.name
+    {{- end }}
+    {{- if .Storage }}
+
+    GCS_BUCKET = google_storage_bucket.files.name
+    {{- end }}
+
+    GOOGLE_CLOUD_PROJECT = var.project
+    {{- if .SMTP }}
+
+    SMTP_HOST     = var.smtp_host
+    SMTP_PORT     = tostring(var.smtp_port)
+    SMTP_FROM     = var.smtp_from
+    SMTP_USERNAME = var.smtp_username
+    {{- end }}
+  }
+
+  # Cloud Run reads these from Secret Manager when an instance starts.
+  secret_settings = {
+    {{- if .HasDatabaseService }}
+    DATABASE_CONN_STRING = google_secret_manager_secret.database.secret_id
+    {{- end }}
+    {{- if .SMTP }}
+
+    SMTP_PASSWORD = google_secret_manager_secret.smtp.secret_id
+    {{- end }}
+  }
+}
+
+resource "google_artifact_registry_repository" "app" {
+  repository_id = local.name
+  location      = var.region
+  format        = "DOCKER"
+
+  cleanup_policies {
+    id     = "keep-newest"
+    action = "KEEP"
+    most_recent_versions {
+      keep_count = 5
+    }
+  }
+  cleanup_policies {
+    id     = "delete-old"
+    action = "DELETE"
+    condition {
+      older_than = "7d"
+    }
+  }
+}
+
+# The app runs as this account, which can do only what the roles below allow.
+resource "google_service_account" "app" {
+  account_id   = "${local.name}-app"
+  display_name = "${local.name} app"
+}
+
+resource "google_cloud_run_v2_service" "web" {
+  name     = local.name
+  location = var.region
+  # Anyone can open the app. Remove this to let in only the accounts you name.
+  invoker_iam_disabled = true
+  # It holds no data, so you can make it again.
+  deletion_protection = false
+
+  scaling {
+    min_instance_count = 0
+    {{- if .HasLitestream }}
+    # SQLite takes one copy of the app. Cloud Run goes over this at times, so
+    # the app also has a lock: see internal/lock.
+    max_instance_count = 1
+    {{- else }}
+    max_instance_count = var.max_instances
+    {{- end }}
+  }
+
+  template {
+    service_account = google_service_account.app.email
+    {{- if .HasLitestream }}
+    # SQLite depends on file locks, so use the generation that is plain Linux.
+    execution_environment = "EXECUTION_ENVIRONMENT_GEN2"
+    {{- else }}
+    # The second generation takes no less than 512Mi.
+    execution_environment = "EXECUTION_ENVIRONMENT_GEN1"
+    {{- end }}
+
+    containers {
+      image = local.first_image
+
+      ports {
+        container_port = 8080
+      }
+
+      resources {
+        # Below one CPU, Cloud Run sends an instance one request at a time.
+        limits = {
+          cpu    = "1"
+          memory = {{ if .HasLitestream }}var.memory{{ else }}"128Mi"{{ end }}
+        }
+        {{- if .HasLitestream }}
+        # Keep the CPU between requests, as Litestream sends changes after them.
+        cpu_idle = false
+        {{- else }}
+        # Pay for the CPU during requests only.
+        cpu_idle = true
+        {{- end }}
+      }
+
+      # This checks the start only. A check while the app runs would restart it
+      # each time the database is down, which does not help.
+      {{- if .HasLitestream }} The old version must
+      # stop first and the database must arrive, so allow five minutes.
+      {{- end }}
+      startup_probe {
+        http_get {
+          path = "/health"
+        }
+        period_seconds    = 3
+        timeout_seconds   = 3
+        failure_threshold = {{ if .HasLitestream }}100{{ else }}20{{ end }}
+      }
+
+      dynamic "env" {
+        for_each = merge(local.settings, {
+          {{- if .HasJobs }}
+          APP_ROLE = "web"
+          {{- end }}
+        })
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      dynamic "env" {
+        for_each = local.secret_settings
+        content {
+          name = env.key
+          value_source {
+            secret_key_ref {
+              secret  = env.value
+              version = "latest"
+            }
+          }
+        }
+      }
+      {{- if .HasDatabaseService }}
+
+      volume_mounts {
+        name       = "cloudsql"
+        mount_path = "/cloudsql"
+      }
+      {{- end }}
+    }
+    {{- if .HasDatabaseService }}
+
+    volumes {
+      name = "cloudsql"
+      cloud_sql_instance {
+        instances = [google_sql_database_instance.main.connection_name]
+      }
+    }
+    {{- end }}
+  }
+
+  # `make deploy` sets the image. gcloud notes its own name and version.
+  lifecycle {
+    ignore_changes = [template[0].containers[0].image, client, client_version]
+  }
+  {{- if or .HasDatabase .SMTP }}
+
+  depends_on = [
+    {{- if .HasLitestream }}
+    google_storage_bucket_iam_member.database,
+    {{- end }}
+    {{- if .HasDatabaseService }}
+    google_project_iam_member.database,
+    google_secret_manager_secret_iam_member.database,
+    google_secret_manager_secret_version.database,
+    {{- end }}
+    {{- if .SMTP }}
+    google_secret_manager_secret_iam_member.smtp,
+    google_secret_manager_secret_version.smtp,
+    {{- end }}
+  ]
+  {{- end }}
+}
+{{- if .HasJobs }}
+
+# Cloud Run gives the web server no CPU between requests, so the worker runs
+# apart from it. It is always on, so it costs money while the app is idle.
+resource "google_cloud_run_v2_worker_pool" "worker" {
+  name                = "${local.name}-worker"
+  location            = var.region
+  deletion_protection = false
+
+  scaling {
+    scaling_mode          = "MANUAL"
+    manual_instance_count = 1
+  }
+
+  template {
+    service_account = google_service_account.app.email
+
+    containers {
+      image = local.first_image
+
+      resources {
+        # The least that a worker pool takes.
+        limits = {
+          cpu    = "1"
+          memory = "512Mi"
+        }
+      }
+
+      dynamic "env" {
+        for_each = merge(local.settings, { APP_ROLE = "worker" })
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      dynamic "env" {
+        for_each = local.secret_settings
+        content {
+          name = env.key
+          value_source {
+            secret_key_ref {
+              secret  = env.value
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      volume_mounts {
+        name       = "cloudsql"
+        mount_path = "/cloudsql"
+      }
+    }
+
+    volumes {
+      name = "cloudsql"
+      cloud_sql_instance {
+        instances = [google_sql_database_instance.main.connection_name]
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [template[0].containers[0].image, client, client_version]
+  }
+
+  depends_on = [
+    google_project_iam_member.database,
+    google_secret_manager_secret_iam_member.database,
+    google_secret_manager_secret_version.database,
+    {{- if .SMTP }}
+    google_secret_manager_secret_iam_member.smtp,
+    google_secret_manager_secret_version.smtp,
+    {{- end }}
+  ]
+}
+{{- end }}
+{{- if .HasDatabaseService }}
+
+# `make deploy` runs this before each release.
+resource "google_cloud_run_v2_job" "migrate" {
+  name                = "${local.name}-migrate"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    template {
+      service_account = google_service_account.app.email
+      max_retries     = 0
+
+      containers {
+        image   = local.first_image
+        command = ["./migrator"]
+        args    = ["up"]
+
+        resources {
+          # The least that a job takes.
+          limits = {
+            cpu    = "1"
+            memory = "512Mi"
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.settings
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+        env {
+          name = "DATABASE_CONN_STRING"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.database.secret_id
+              version = "latest"
+            }
+          }
+        }
+
+        volume_mounts {
+          name       = "cloudsql"
+          mount_path = "/cloudsql"
+        }
+      }
+
+      volumes {
+        name = "cloudsql"
+        cloud_sql_instance {
+          instances = [google_sql_database_instance.main.connection_name]
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [template[0].template[0].containers[0].image, client, client_version]
+  }
+
+  depends_on = [
+    google_project_iam_member.database,
+    google_secret_manager_secret_iam_member.database,
+    google_secret_manager_secret_version.database,
+  ]
+}
+{{- end }}
+{{- if .HasLitestream }}
+
+# `make deploy` runs this before each release. It tries the migrations on a copy
+# of the database. The app runs them on the real one when it starts.
+resource "google_cloud_run_v2_job" "migrate" {
+  name                = "${local.name}-migrate"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    template {
+      service_account = google_service_account.app.email
+      max_retries     = 0
+
+      containers {
+        image   = local.first_image
+        command = ["./start"]
+        args    = ["rehearse"]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = var.memory
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.settings
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [template[0].template[0].containers[0].image, client, client_version]
+  }
+
+  depends_on = [google_storage_bucket_iam_member.database]
+}
+{{- end }}
+{{- if .SMTP }}
+
+resource "google_secret_manager_secret" "smtp" {
+  secret_id = "${local.name}-smtp-password"
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_version" "smtp" {
+  secret      = google_secret_manager_secret.smtp.id
+  secret_data = var.smtp_password
+}
+
+resource "google_secret_manager_secret_iam_member" "smtp" {
+  secret_id = google_secret_manager_secret.smtp.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = google_service_account.app.member
+}
+{{- end }}
+
+# The secrets that the app reads with its SecretManager.
+resource "google_secret_manager_secret" "app" {
+  for_each  = var.app_secrets
+  secret_id = each.value
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_iam_member" "app" {
+  for_each  = google_secret_manager_secret.app
+  secret_id = each.value.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = google_service_account.app.member
+}

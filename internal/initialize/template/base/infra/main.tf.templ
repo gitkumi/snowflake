@@ -1,0 +1,31 @@
+terraform {
+  required_version = ">= 1.10"
+
+  # State holds passwords, so it lives in a private bucket. `make infra.init`
+  # creates the bucket and fills in its name.
+  backend "gcs" {}
+
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 8.12"
+    }
+    {{- if .HasDatabaseService }}
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.9"
+    }
+    {{- end }}
+  }
+}
+
+provider "google" {
+  project = var.project
+  region  = var.region
+}
+
+locals {
+  # Start the name of every resource with this, so environments do not clash.
+  # The Makefile builds the same name for `make deploy`.
+  name = "{{ .CloudName }}-${var.environment}"
+}

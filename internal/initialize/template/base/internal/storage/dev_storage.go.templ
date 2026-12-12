@@ -1,13 +1,18 @@
 package storage
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
-	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -15,342 +20,253 @@ import (
 	"strings"
 	"sync"
 	"time"
-{{- if .DevStorageDashboard }}
-	"encoding/hex"
-	"fmt"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
-{{- end }}
 )
 
-const maxObjects = 1000
-{{- if .DevStorageDashboard }}
-
-const objectPreviewMax = 4096
-{{- end }}
-
-// StoredObject is a development-only snapshot of an uploaded object.
+// StoredObject describes an object in DevStorage.
 type StoredObject struct {
 	Key         string    `json:"key"`
 	ContentType string    `json:"content_type"`
-	Data        []byte    `json:"data"`
 	Size        int64     `json:"size"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// DevStorage captures objects locally for development inspection.
+// DevStorage keeps objects in a local folder. It is for development only.
+//
+// Each object is two files: its content and a JSON file that describes it. They
+// are named after a hash of the key, because a key may hold "..", or be both a
+// file and a folder to the file system, as "a" and "a/b" are.
 type DevStorage struct {
 	mu      sync.RWMutex
-	objects []StoredObject
-	path    string
+	dir     string
+	fileURL string
 	logger  *slog.Logger
 }
 
-type storageSnapshot struct {
-	Objects []StoredObject `json:"objects"`
+const infoSuffix = ".json"
+
+// NewDevStorage creates a DevStorage that keeps its files in dir. fileURL is
+// the address of the file route that Routes adds.
+func NewDevStorage(dir string, fileURL string, logger *slog.Logger) *DevStorage {
+	return &DevStorage{dir: dir, fileURL: fileURL, logger: logger}
 }
 
-// NewDevStorage creates a new DevStorage backed by a JSON snapshot file.
-func NewDevStorage(path string, logger *slog.Logger) *DevStorage {
-	s := &DevStorage{path: path, logger: logger}
-	s.load()
-	return s
-}
-
-{{- if .DevStorageDashboard }}
-
-// Routes mounts the dev storage UI onto the given router group.
+// Routes mounts the file route{{ if .DevStorageDashboard }} and the dev storage UI{{ end }} onto the given router group.
 func (s *DevStorage) Routes(rg *gin.RouterGroup) {
+	rg.GET("/file", handleDownloadFile(s))
+	rg.PUT("/file", handleUploadFile(s))
+{{- if .DevStorageDashboard }}
 	rg.GET("", handleList(s))
 	rg.GET("/object", handleShow(s))
 	rg.POST("/upload", handleUpload(s))
 	rg.POST("/delete", handleDelete(s))
 	rg.POST("/clear", handleClear(s))
-}
 {{- end }}
-
-// Get downloads an object into a temporary file and returns its local path.
-func (s *DevStorage) Get(ctx context.Context, key string) (string, error) {
-	object, ok := s.GetObject(key)
-	if !ok {
-		return "", os.ErrNotExist
-	}
-
-	file, err := os.CreateTemp("", "{{ .Name }}-dev-storage-*-"+tempPattern(path.Base(object.Key)))
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-
-	if _, err := file.Write(object.Data); err != nil {
-		os.Remove(file.Name())
-		return "", err
-	}
-
-	return file.Name(), nil
 }
 
-// List returns stored objects matching prefix in reverse chronological order.
+func (s *DevStorage) contentPath(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(s.dir, hex.EncodeToString(sum[:]))
+}
+
+// Get opens an object.
+func (s *DevStorage) Get(ctx context.Context, key string) (*Object, error) {
+	info, file, err := s.open(key)
+	if err != nil {
+		return nil, err
+	}
+	return &Object{Body: file, ContentType: info.ContentType, Size: info.Size}, nil
+}
+
+// open returns an object's description and its content, which the caller closes.
+func (s *DevStorage) open(key string) (StoredObject, *os.File, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	info, err := readInfo(s.contentPath(key) + infoSuffix)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			err = ErrNotFound
+		}
+		return StoredObject{}, nil, fmt.Errorf("get %q: %w", key, err)
+	}
+	file, err := os.Open(s.contentPath(key))
+	if err != nil {
+		return StoredObject{}, nil, fmt.Errorf("get %q: %w", key, err)
+	}
+
+	return info, file, nil
+}
+
+// List returns the objects whose key starts with prefix, in key order.
 func (s *DevStorage) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	objects := s.ListObjects(prefix)
-	items := make([]ObjectInfo, 0, len(objects))
-	for _, object := range objects {
-		items = append(items, ObjectInfo{
+	stored, err := s.ListObjects(prefix)
+	if err != nil {
+		return nil, err
+	}
+
+	objects := make([]ObjectInfo, 0, len(stored))
+	for _, object := range stored {
+		objects = append(objects, ObjectInfo{
 			Key:          object.Key,
 			Size:         object.Size,
 			LastModified: object.CreatedAt,
 		})
 	}
-	return items, nil
+	return objects, nil
 }
 
-// Upload stores an object locally for later inspection.
-func (s *DevStorage) Upload(ctx context.Context, key string, file multipart.File) (string, error) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return "", errors.New("key is required")
-	}
-
-	data, err := io.ReadAll(file)
-	if err != nil {
-		return "", err
-	}
-
-	contentType := http.DetectContentType(data)
-	if len(data) == 0 {
-		contentType = "application/octet-stream"
-	}
-
-	object := StoredObject{
-		Key:         key,
-		ContentType: contentType,
-		Data:        data,
-		Size:        int64(len(data)),
-		CreatedAt:   time.Now(),
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if idx := s.indexLocked(key); idx >= 0 {
-		s.objects = append(s.objects[:idx], s.objects[idx+1:]...)
-	}
-
-	s.objects = append(s.objects, object)
-	if len(s.objects) > maxObjects {
-		s.objects = s.objects[len(s.objects)-maxObjects:]
-	}
-
-	s.save()
-	s.logger.Debug("object captured in dev storage", "key", key, "size", object.Size)
-
-	return key, nil
-}
-
-// Delete removes a stored object.
-func (s *DevStorage) Delete(ctx context.Context, key string) error {
-	key = strings.TrimSpace(key)
+// Upload stores an object in the folder.
+func (s *DevStorage) Upload(ctx context.Context, key string, body io.Reader) error {
 	if key == "" {
 		return errors.New("key is required")
 	}
 
+	contentType, body, err := detectContentType(key, body)
+	if err != nil {
+		return fmt.Errorf("read %q: %w", key, err)
+	}
+
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return fmt.Errorf("create storage folder: %w", err)
+	}
+
+	// Write beside the old content and swap at the end, so that a broken upload
+	// leaves the old object whole.
+	file, err := os.CreateTemp(s.dir, "upload-*")
+	if err != nil {
+		return fmt.Errorf("upload %q: %w", key, err)
+	}
+	defer os.Remove(file.Name())
+	size, copyErr := io.Copy(file, body)
+	if err := errors.Join(copyErr, file.Close()); err != nil {
+		return fmt.Errorf("upload %q: %w", key, err)
+	}
+
+	info, err := json.Marshal(StoredObject{
+		Key:         key,
+		ContentType: contentType,
+		Size:        size,
+		CreatedAt:   time.Now(),
+	})
+	if err != nil {
+		return fmt.Errorf("upload %q: %w", key, err)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx := s.indexLocked(key)
-	if idx < 0 {
-		return os.ErrNotExist
+	if err := os.Rename(file.Name(), s.contentPath(key)); err != nil {
+		return fmt.Errorf("upload %q: %w", key, err)
+	}
+	if err := os.WriteFile(s.contentPath(key)+infoSuffix, info, 0o644); err != nil {
+		return fmt.Errorf("upload %q: %w", key, err)
 	}
 
-	s.objects = append(s.objects[:idx], s.objects[idx+1:]...)
-	s.save()
-
+	s.logger.Debug("object stored in dev storage", "key", key, "size", size)
 	return nil
 }
 
-// Clear removes all stored objects.
-func (s *DevStorage) Clear() {
+// Delete removes an object.
+func (s *DevStorage) Delete(ctx context.Context, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.objects = nil
-	s.save()
+	for _, name := range []string{s.contentPath(key) + infoSuffix, s.contentPath(key)} {
+		if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("delete %q: %w", key, err)
+		}
+	}
+	return nil
 }
 
-// GetObject returns a single stored object by key.
-func (s *DevStorage) GetObject(key string) (StoredObject, bool) {
+// DownloadURL returns the address of the object's content. Unlike the address
+// that S3 gives, it does not expire.
+func (s *DevStorage) DownloadURL(ctx context.Context, key string, expires time.Duration) (string, error) {
+	return s.fileURL + "?key=" + url.QueryEscape(key), nil
+}
+
+// UploadURL returns an address that takes the object's content. Unlike the
+// address that S3 gives, it does not expire.
+func (s *DevStorage) UploadURL(ctx context.Context, key string, expires time.Duration) (string, error) {
+	return s.DownloadURL(ctx, key, expires)
+}
+
+// ListObjects returns the objects whose key starts with prefix, in key order.
+func (s *DevStorage) ListObjects(prefix string) ([]StoredObject, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	idx := s.indexLocked(key)
-	if idx < 0 {
-		return StoredObject{}, false
-	}
-
-	return cloneObject(s.objects[idx]), true
-}
-
-// ListObjects returns objects filtered by prefix in reverse chronological order.
-func (s *DevStorage) ListObjects(prefix string) []StoredObject {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	items := make([]StoredObject, 0, len(s.objects))
-	for _, object := range s.objects {
-		if prefix != "" && !strings.HasPrefix(object.Key, prefix) {
-			continue
-		}
-		items = append(items, cloneObject(object))
-	}
-
-	slices.SortStableFunc(items, func(a StoredObject, b StoredObject) int {
-		if a.CreatedAt.Equal(b.CreatedAt) {
-			return strings.Compare(a.Key, b.Key)
-		}
-		if a.CreatedAt.After(b.CreatedAt) {
-			return -1
-		}
-		return 1
-	})
-
-	return items
-}
-
-func (s *DevStorage) indexLocked(key string) int {
-	for i := range s.objects {
-		if s.objects[i].Key == key {
-			return i
-		}
-	}
-	return -1
-}
-
-func (s *DevStorage) load() {
-	data, err := os.ReadFile(s.path)
+	names, err := filepath.Glob(filepath.Join(s.dir, "*"+infoSuffix))
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			s.logger.Error("failed to read storage file", "path", s.path, "error", err)
+		return nil, fmt.Errorf("list dev storage: %w", err)
+	}
+
+	var objects []StoredObject
+	for _, name := range names {
+		object, err := readInfo(name)
+		if err != nil {
+			return nil, fmt.Errorf("list dev storage: %w", err)
 		}
-		return
+		if strings.HasPrefix(object.Key, prefix) {
+			objects = append(objects, object)
+		}
 	}
-
-	var snap storageSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
-		s.logger.Error("failed to parse storage file", "path", s.path, "error", err)
-		return
-	}
-
-	s.objects = snap.Objects
+	slices.SortFunc(objects, func(a, b StoredObject) int { return cmp.Compare(a.Key, b.Key) })
+	return objects, nil
 }
 
-func (s *DevStorage) save() {
-	dir := filepath.Dir(s.path)
-	if dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			s.logger.Error("failed to create storage directory", "path", dir, "error", err)
+func readInfo(name string) (StoredObject, error) {
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return StoredObject{}, err
+	}
+	var object StoredObject
+	if err := json.Unmarshal(data, &object); err != nil {
+		return StoredObject{}, fmt.Errorf("parse %s: %w", name, err)
+	}
+	return object, nil
+}
+
+// handleDownloadFile stands in for the address that S3 signs for a download.
+func handleDownloadFile(store *DevStorage) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		key := c.Query("key")
+		object, err := store.Get(c.Request.Context(), key)
+		if errors.Is(err, ErrNotFound) {
+			c.String(http.StatusNotFound, "object not found")
 			return
 		}
-	}
-
-	data, err := json.Marshal(storageSnapshot{Objects: s.objects})
-	if err != nil {
-		s.logger.Error("failed to marshal storage snapshot", "error", err)
-		return
-	}
-
-	if err := os.WriteFile(s.path, data, 0o644); err != nil {
-		s.logger.Error("failed to write storage file", "path", s.path, "error", err)
-	}
-}
-
-func cloneObject(object StoredObject) StoredObject {
-	out := object
-	out.Data = append([]byte(nil), object.Data...)
-	return out
-}
-
-func tempPattern(key string) string {
-	key = strings.ReplaceAll(key, "/", "_")
-	if key == "" || key == "." {
-		return "object"
-	}
-	return key
-}
-{{- if .DevStorageDashboard }}
-
-func formatObjectSize(size int64) string {
-	switch {
-	case size < 1024:
-		return fmt.Sprintf("%dB", size)
-	case size < 1024*1024:
-		return fmt.Sprintf("%.1fKB", float64(size)/1024)
-	default:
-		return fmt.Sprintf("%.1fMB", float64(size)/(1024*1024))
-	}
-}
-
-func objectPreview(object StoredObject) string {
-	data := object.Data
-	truncated := len(data) > objectPreviewMax
-	if truncated {
-		data = data[:objectPreviewMax]
-	}
-
-	if objectIsText(object) {
-		data = validUTF8Prefix(data)
-		text := string(data)
-		if truncated {
-			return text + "\n\n[preview truncated]"
+		if err != nil {
+			store.logger.Error("failed to get object", "key", key, "error", err)
+			c.String(http.StatusInternalServerError, "failed to get object")
+			return
 		}
-		if text == "" {
-			return "(empty)"
+		defer object.Body.Close()
+
+		// An uploaded page must not run as part of the app. A browser still shows
+		// an attachment inside an <img>.
+		c.DataFromReader(http.StatusOK, object.Size, object.ContentType, object.Body, map[string]string{
+			"Content-Disposition":    "attachment; filename*=UTF-8''" + url.PathEscape(path.Base(key)),
+			"X-Content-Type-Options": "nosniff",
+		})
+	}
+}
+
+// handleUploadFile stands in for the address that S3 signs for an upload.
+func handleUploadFile(store *DevStorage) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		key := c.Query("key")
+		if key == "" {
+			c.String(http.StatusBadRequest, "key is required")
+			return
 		}
-		return text
+		if err := store.Upload(c.Request.Context(), key, c.Request.Body); err != nil {
+			store.logger.Error("failed to store object", "key", key, "error", err)
+			c.String(http.StatusInternalServerError, "failed to store object")
+			return
+		}
+		c.Status(http.StatusOK)
 	}
-
-	dump := hex.Dump(data)
-	if truncated {
-		return dump + fmt.Sprintf("\n[%d more bytes]", len(object.Data)-len(data))
-	}
-	if dump == "" {
-		return "(empty)"
-	}
-	return dump
 }
-
-func objectIsText(object StoredObject) bool {
-	contentType := strings.ToLower(object.ContentType)
-	switch {
-	case strings.HasPrefix(contentType, "text/"):
-		return true
-	case strings.Contains(contentType, "json"):
-		return true
-	case strings.Contains(contentType, "xml"):
-		return true
-	case strings.Contains(contentType, "javascript"):
-		return true
-	case strings.Contains(contentType, "yaml"):
-		return true
-	}
-
-	return utf8.Valid(object.Data)
-}
-
-func truncateLabel(value string, width int) string {
-	if len(value) <= width {
-		return value
-	}
-	if width <= 3 {
-		return value[:width]
-	}
-	return value[:width-3] + "..."
-}
-
-func validUTF8Prefix(data []byte) []byte {
-	for len(data) > 0 && !utf8.Valid(data) {
-		data = data[:len(data)-1]
-	}
-	return data
-}
-{{- end }}

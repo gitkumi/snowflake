@@ -3,13 +3,9 @@ package db
 import (
 	"database/sql"
 	"fmt"
-	"sort"
-	"strconv"
+	"maps"
+	"slices"
 	"strings"
-{{- if eq .Database.String "postgres" }}
-
-	"github.com/lib/pq"
-{{- end }}
 )
 
 type tableInfo struct {
@@ -28,16 +24,14 @@ type columnInfo struct {
 
 type queryResult struct {
 	Columns   []string
-	Rows      [][]string
+	Rows      [][]sql.NullString
 	Affected  int64
 	Error     string
 	Truncated bool
 }
 
 func devQuoteIdent(name string) string {
-{{- if eq .Database.String "postgres" }}
-	return pq.QuoteIdentifier(name)
-{{- else if or (eq .Database.String "mysql") (eq .Database.String "mariadb") }}
+{{- if or (eq .Database.String "mysql") (eq .Database.String "mariadb") }}
 	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 {{- else }}
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
@@ -90,7 +84,21 @@ func devListTables(db *sql.DB) ([]tableInfo, error) {
 		}
 		tables = append(tables, t)
 	}
-	return tables, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+{{- if eq .Database.String "sqlite3" }}
+
+	// SQLite keeps no row counts, so count each table.
+	for i := range tables {
+		count, err := devCountRows(db, tables[i].Name)
+		if err != nil {
+			return nil, err
+		}
+		tables[i].RowCount = count
+	}
+{{- end }}
+	return tables, nil
 }
 
 func devListColumns(db *sql.DB, table string) ([]columnInfo, error) {
@@ -245,7 +253,7 @@ func devCountRows(db *sql.DB, table string) (int64, error) {
 // devRowPage is a single cursor page of rows from a table browse.
 type devRowPage struct {
 	Columns     []string
-	Rows        [][]string
+	Rows        [][]sql.NullString
 	FirstCursor string
 	LastCursor  string
 	HasPrev     bool
@@ -284,8 +292,10 @@ func devSelectRows(db *sql.DB, table string, columns []columnInfo, cursor, dir s
 	where := ""
 	var args []interface{}
 	if cursor != "" {
+		// The database turns the text into the key's own type. Do not guess it
+		// here: a text key can look like a number.
 		where = fmt.Sprintf(" WHERE %s %s %s", pk, op, devPlaceholder(1))
-		args = append(args, devCursorArg(cursor))
+		args = append(args, cursor)
 	}
 
 	// Over-fetch one row so the presence of an extra row signals another page.
@@ -332,41 +342,38 @@ func devSelectRows(db *sql.DB, table string, columns []columnInfo, cursor, dir s
 		}
 	}
 	if pkIdx >= 0 && len(data) > 0 {
-		page.FirstCursor = data[0][pkIdx]
-		page.LastCursor = data[len(data)-1][pkIdx]
+		page.FirstCursor = data[0][pkIdx].String
+		page.LastCursor = data[len(data)-1][pkIdx].String
 	}
 
 	return page, nil
 }
 
-// devCursorArg keeps numeric keys comparable as numbers; other keys compare as
-// text. Passing a string for a numeric column would fail the comparison.
-func devCursorArg(s string) interface{} {
-	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return n
-	}
-	return s
-}
-
-func devSelectRow(db *sql.DB, table string, pkValues map[string]string) ([]string, []string, error) {
+// devSelectRow returns one row as a map from column to value.
+func devSelectRow(db *sql.DB, table string, pkValues map[string]string) (map[string]sql.NullString, error) {
 	where, args := devBuildWhereClause(pkValues)
 	query := fmt.Sprintf("SELECT * FROM %s WHERE %s LIMIT 1",
 		devQuoteIdent(table), where)
 
 	rows, err := db.Query(query, args...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer rows.Close()
 
 	cols, data, _, err := devScanRows(rows, 0)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(data) == 0 {
-		return nil, nil, sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
-	return cols, data[0], nil
+
+	row := make(map[string]sql.NullString, len(cols))
+	for i, col := range cols {
+		row[col] = data[0][i]
+	}
+	return row, nil
 }
 
 func devInsertRow(db *sql.DB, table string, columns []columnInfo, values map[string]string) error {
@@ -392,6 +399,16 @@ func devInsertRow(db *sql.DB, table string, columns []columnInfo, values map[str
 		}
 	}
 
+	if len(colNames) == 0 {
+		// Every column has a default, so there is nothing to list.
+{{- if or (eq .Database.String "mysql") (eq .Database.String "mariadb") }}
+		_, err := db.Exec(fmt.Sprintf("INSERT INTO %s () VALUES ()", devQuoteIdent(table)))
+{{- else }}
+		_, err := db.Exec(fmt.Sprintf("INSERT INTO %s DEFAULT VALUES", devQuoteIdent(table)))
+{{- end }}
+		return err
+	}
+
 	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
 		devQuoteIdent(table),
 		strings.Join(colNames, ", "),
@@ -401,29 +418,24 @@ func devInsertRow(db *sql.DB, table string, columns []columnInfo, values map[str
 	return err
 }
 
-func devUpdateRow(db *sql.DB, table string, columns []columnInfo, pkValues map[string]string, values map[string]string) error {
+// devUpdateRow writes the given columns and leaves the others alone.
+func devUpdateRow(db *sql.DB, table string, pkValues map[string]string, changes map[string]sql.NullString) error {
+	if len(changes) == 0 {
+		return nil
+	}
+
 	var setClauses []string
 	var args []interface{}
-	i := 1
-
-	for _, col := range columns {
-		if col.IsPrimaryKey {
-			continue
-		}
-		val, ok := values[col.Name]
-		if !ok {
-			continue
-		}
-		if val == "" && col.IsNullable {
-			setClauses = append(setClauses, devQuoteIdent(col.Name)+" = NULL")
+	for _, col := range slices.Sorted(maps.Keys(changes)) {
+		if value := changes[col]; value.Valid {
+			args = append(args, value.String)
+			setClauses = append(setClauses, fmt.Sprintf("%s = %s", devQuoteIdent(col), devPlaceholder(len(args))))
 		} else {
-			setClauses = append(setClauses, fmt.Sprintf("%s = %s", devQuoteIdent(col.Name), devPlaceholder(i)))
-			args = append(args, val)
-			i++
+			setClauses = append(setClauses, devQuoteIdent(col)+" = NULL")
 		}
 	}
 
-	where, whereArgs := devBuildWhereClauseOffset(pkValues, i)
+	where, whereArgs := devBuildWhereClauseOffset(pkValues, len(args)+1)
 	args = append(args, whereArgs...)
 
 	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s",
@@ -481,45 +493,31 @@ func devExecQuery(db *sql.DB, query string) queryResult {
 
 const maxQueryRows = 1000
 
-func devScanRows(rows *sql.Rows, limit int) ([]string, [][]string, bool, error) {
+func devScanRows(rows *sql.Rows, limit int) ([]string, [][]sql.NullString, bool, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, nil, false, err
 	}
 
-	ptrs := make([]*sql.NullString, len(columns))
-	scanDest := make([]interface{}, len(columns))
-	for i := range ptrs {
-		ptrs[i] = &sql.NullString{}
-		scanDest[i] = ptrs[i]
-	}
-
-	var result [][]string
-	truncated := false
+	var result [][]sql.NullString
 	for rows.Next() {
 		if limit > 0 && len(result) >= limit {
-			truncated = true
-			break
+			return columns, result, true, nil
 		}
-		if err := rows.Scan(scanDest...); err != nil {
+		row := make([]sql.NullString, len(columns))
+		dest := make([]interface{}, len(columns))
+		for i := range row {
+			dest[i] = &row[i]
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, nil, false, err
-		}
-		row := make([]string, len(columns))
-		for i, p := range ptrs {
-			if p.Valid {
-				row[i] = p.String
-			} else {
-				row[i] = "NULL"
-			}
 		}
 		result = append(result, row)
 	}
-	if !truncated {
-		if err := rows.Err(); err != nil {
-			return nil, nil, false, err
-		}
+	if err := rows.Err(); err != nil {
+		return nil, nil, false, err
 	}
-	return columns, result, truncated, nil
+	return columns, result, false, nil
 }
 
 func devBuildWhereClause(pkValues map[string]string) (string, []interface{}) {
@@ -527,11 +525,7 @@ func devBuildWhereClause(pkValues map[string]string) (string, []interface{}) {
 }
 
 func devBuildWhereClauseOffset(pkValues map[string]string, start int) (string, []interface{}) {
-	keys := make([]string, 0, len(pkValues))
-	for col := range pkValues {
-		keys = append(keys, col)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(pkValues))
 
 	clauses := make([]string, 0, len(keys))
 	args := make([]interface{}, 0, len(keys))

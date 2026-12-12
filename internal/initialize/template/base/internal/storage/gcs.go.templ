@@ -1,0 +1,149 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	gcs "cloud.google.com/go/storage"
+	"google.golang.org/api/iterator"
+)
+
+// uploadChunkSize is how much of a file an upload holds in memory. The package
+// takes 16 MiB unless told, which is a lot for a small instance. Google wants a
+// multiple of 256 KiB.
+const uploadChunkSize = 2 << 20
+
+// GCSStorage keeps files in Google Cloud Storage.
+type GCSStorage struct {
+	client *gcs.Client
+	bucket *gcs.BucketHandle
+}
+
+type GCSStorageConfig struct {
+	Bucket string
+}
+
+// NewGCSStorage builds the client once and reuses it for all operations. It
+// uses Application Default Credentials, so it needs no keys. Close it when done.
+func NewGCSStorage(ctx context.Context, cfg *GCSStorageConfig) (*GCSStorage, error) {
+	if cfg.Bucket == "" {
+		return nil, errors.New("bucket is required")
+	}
+
+	client, err := gcs.NewClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return &GCSStorage{client: client, bucket: client.Bucket(cfg.Bucket)}, nil
+}
+
+// Close closes the connections to Google Cloud.
+func (s *GCSStorage) Close() error {
+	return s.client.Close()
+}
+
+func (s *GCSStorage) Get(ctx context.Context, key string) (*Object, error) {
+	reader, err := s.bucket.Object(key).NewReader(ctx)
+	if err != nil {
+		if errors.Is(err, gcs.ErrObjectNotExist) {
+			return nil, fmt.Errorf("get %q: %w", key, ErrNotFound)
+		}
+		return nil, fmt.Errorf("get %q: %w", key, err)
+	}
+
+	return &Object{
+		Body:        reader,
+		ContentType: reader.Attrs.ContentType,
+		Size:        reader.Attrs.Size,
+	}, nil
+}
+
+func (s *GCSStorage) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	query := &gcs.Query{Prefix: prefix}
+	if err := query.SetAttrSelection([]string{"Name", "Size", "Updated"}); err != nil {
+		return nil, fmt.Errorf("list %q: %w", prefix, err)
+	}
+
+	objects := []ObjectInfo{}
+	it := s.bucket.Objects(ctx, query)
+	for {
+		attrs, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			return objects, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list %q: %w", prefix, err)
+		}
+		objects = append(objects, ObjectInfo{
+			Key:          attrs.Name,
+			Size:         attrs.Size,
+			LastModified: attrs.Updated,
+		})
+	}
+}
+
+// Upload sends a large body in parts, so it never holds all of it in memory.
+func (s *GCSStorage) Upload(ctx context.Context, key string, body io.Reader) error {
+	contentType, body, err := detectContentType(key, body)
+	if err != nil {
+		return fmt.Errorf("read %q: %w", key, err)
+	}
+
+	// If body fails halfway, this drops the upload. Closing the writer instead
+	// would store the half that was read.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	writer := s.bucket.Object(key).NewWriter(ctx)
+	writer.ContentType = contentType
+	writer.ChunkSize = uploadChunkSize
+	if _, err := io.Copy(writer, body); err != nil {
+		return fmt.Errorf("upload %q: %w", key, err)
+	}
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("upload %q: %w", key, err)
+	}
+
+	return nil
+}
+
+func (s *GCSStorage) Delete(ctx context.Context, key string) error {
+	if err := s.bucket.Object(key).Delete(ctx); err != nil && !errors.Is(err, gcs.ErrObjectNotExist) {
+		return fmt.Errorf("delete %q: %w", key, err)
+	}
+
+	return nil
+}
+
+func (s *GCSStorage) DownloadURL(_ context.Context, key string, expires time.Duration) (string, error) {
+	url, err := s.signedURL("GET", key, expires)
+	if err != nil {
+		return "", fmt.Errorf("sign download of %q: %w", key, err)
+	}
+
+	return url, nil
+}
+
+func (s *GCSStorage) UploadURL(_ context.Context, key string, expires time.Duration) (string, error) {
+	url, err := s.signedURL("PUT", key, expires)
+	if err != nil {
+		return "", fmt.Errorf("sign upload of %q: %w", key, err)
+	}
+
+	return url, nil
+}
+
+// signedURL asks Google to sign with the app's service account, which needs the
+// role roles/iam.serviceAccountTokenCreator on itself. An address lives for
+// seven days at most.
+func (s *GCSStorage) signedURL(method, key string, expires time.Duration) (string, error) {
+	return s.bucket.SignedURL(key, &gcs.SignedURLOptions{
+		Scheme:  gcs.SigningSchemeV4,
+		Method:  method,
+		Expires: time.Now().Add(expires),
+	})
+}

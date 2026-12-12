@@ -1,0 +1,134 @@
+package storage
+
+import (
+	"encoding/json"
+	"io"
+	"maps"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeGCS stands in for a bucket named files. It lists two objects at a time.
+type fakeGCS struct {
+	mu      sync.Mutex
+	objects map[string]fakeObject
+}
+
+type fakeObject struct {
+	body        []byte
+	contentType string
+}
+
+func (f *fakeGCS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	upload := r.URL.Path == "/upload/storage/v1/b/files/o"
+	key, isObject := strings.CutPrefix(r.URL.Path, "/storage/v1/b/files/o/")
+	download, isDownload := strings.CutPrefix(r.URL.Path, "/files/")
+	switch {
+	case upload && r.Method == http.MethodPost && r.URL.Query().Get("uploadType") == "multipart":
+		f.upload(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/storage/v1/b/files/o":
+		f.list(w, r)
+	case r.Method == http.MethodDelete && isObject:
+		if _, ok := f.objects[key]; !ok {
+			http.Error(w, "no such object", http.StatusNotFound)
+			return
+		}
+		delete(f.objects, key)
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodGet && isDownload:
+		object, ok := f.objects[download]
+		if !ok {
+			http.Error(w, "no such object", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", object.contentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(object.body)))
+		_, _ = w.Write(object.body)
+	default:
+		http.Error(w, "unexpected request", http.StatusNotImplemented)
+	}
+}
+
+// upload reads the object's details and then its content.
+func (f *fakeGCS) upload(w http.ResponseWriter, r *http.Request) {
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	parts := multipart.NewReader(r.Body, params["boundary"])
+	var details struct{ Name, ContentType string }
+	part, err := parts.NextPart()
+	if err == nil {
+		err = json.NewDecoder(part).Decode(&details)
+	}
+	if err == nil {
+		part, err = parts.NextPart()
+	}
+	var body []byte
+	if err == nil {
+		body, err = io.ReadAll(part)
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.objects[details.Name] = fakeObject{body, details.ContentType}
+	_ = json.NewEncoder(w).Encode(map[string]string{"name": details.Name, "bucket": "files"})
+}
+
+func (f *fakeGCS) list(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	type item struct {
+		Name    string `json:"name"`
+		Size    string `json:"size"`
+		Updated string `json:"updated"`
+	}
+	var page struct {
+		NextPageToken string `json:"nextPageToken,omitempty"`
+		Items         []item `json:"items"`
+	}
+	for _, key := range slices.Sorted(maps.Keys(f.objects)) {
+		if !strings.HasPrefix(key, query.Get("prefix")) || key <= query.Get("pageToken") {
+			continue
+		}
+		if len(page.Items) == 2 {
+			page.NextPageToken = page.Items[1].Name
+			break
+		}
+		size := strconv.Itoa(len(f.objects[key].body))
+		page.Items = append(page.Items, item{key, size, time.Now().UTC().Format(time.RFC3339)})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(page)
+}
+
+func TestGCSStorage(t *testing.T) {
+	server := httptest.NewServer(&fakeGCS{objects: map[string]fakeObject{}})
+	defer server.Close()
+	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
+
+	store, err := NewGCSStorage(t.Context(), &GCSStorageConfig{Bucket: "files"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	testStorage(t, store)
+}
+
+func TestNewGCSStorageNeedsBucket(t *testing.T) {
+	if _, err := NewGCSStorage(t.Context(), &GCSStorageConfig{}); err == nil {
+		t.Error("expected an error without a bucket")
+	}
+}

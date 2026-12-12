@@ -1,0 +1,56 @@
+name: Smoke test
+
+# Generates projects, runs their own checks, then starts them. The nightly run
+# finds new package releases that break new projects.
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "master" ]
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no parts
+            flags: ""
+          - name: sqlite
+            flags: "-d sqlite3 -m github.com/you/smoke --smtp --storage --dev-db-dashboard --dev-mailbox-dashboard --dev-storage-dashboard"
+          - name: postgres
+            flags: "-d postgres --jobs absurd --smtp --storage --dev-db-dashboard --dev-mailbox-dashboard --dev-storage-dashboard --dev-jobs-dashboard"
+          - name: mysql
+            flags: "-d mysql --dev-db-dashboard"
+          - name: gcp
+            flags: "-d postgres --cloud gcp --jobs absurd --smtp --storage"
+            image: "1"
+          - name: sqlite on gcp
+            flags: "-d sqlite3 --cloud gcp --storage"
+            image: "1"
+          - name: mariadb
+            flags: "-d mariadb --storage --dev-db-dashboard"
+    name: smoke (${{ matrix.name }})
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@v2
+
+      - name: Generate, check and start a project
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: ./scripts/smoke.sh --container docker ${{ matrix.flags }}

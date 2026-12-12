@@ -1,9 +1,10 @@
 package handlers
 
 import (
+	"log/slog"
 	"net/http"
 
-	"{{ .Name }}/internal/jobs"
+	"{{ .Module }}/internal/jobs"
 
 	"github.com/earendil-works/absurd/sdks/go/absurd"
 	"github.com/gin-gonic/gin"
@@ -20,13 +21,14 @@ func HandleEnqueueExampleJob(client *absurd.Client) gin.HandlerFunc {
 
 		spawned, err := jobs.ExampleJob.Spawn(c.Request.Context(), client, params)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			slog.ErrorContext(c.Request.Context(), "failed to start job", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start job"})
 			return
 		}
 
-		c.JSON(http.StatusAccepted, gin.H{
+		c.JSON(http.StatusAccepted, gin.H{"data": gin.H{
 			"task_id": spawned.TaskID,
 			"run_id":  spawned.RunID,
-		})
+		}})
 	}
 }

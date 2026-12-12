@@ -1,0 +1,42 @@
+package main
+
+import (
+	"net"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+)
+
+// localOnly guards the /dev pages. They have no login, yet any site open in the
+// developer's browser can send requests to this machine.
+func localOnly() gin.HandlerFunc {
+	protection := http.NewCrossOriginProtection()
+
+	return func(c *gin.Context) {
+		// A site can point its own domain at 127.0.0.1 and so pass for the same
+		// origin, but it cannot change the Host header its domain puts there.
+		if !isLocalhost(c.Request.Host) {
+			c.String(http.StatusForbidden, "open this page at localhost")
+			c.Abort()
+			return
+		}
+		if err := protection.Check(c.Request); err != nil {
+			c.String(http.StatusForbidden, "cross-origin request refused")
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+func isLocalhost(hostport string) bool {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host = hostport
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

@@ -18,29 +18,16 @@ You can also download a program for Linux, macOS or Windows from
 
 Snowflake calls other programs. Which ones you need depends on what you pick.
 
-| Tool                           | Needed for                                      |
-| ------------------------------ | ----------------------------------------------- |
-| Go 1.26 or later               | every project                                   |
-| `make`                         | every project                                   |
-| `templ`                        | [HTML](html.md) and [dashboards](dashboards.md) |
-| `sqlc`                         | [resources](resources.md)                       |
-| `air`                          | `make dev`                                      |
-| `gotestsum`                    | `make test`                                     |
-| Podman or Docker, with Compose | Postgres, MySQL, MariaDB, Redis and Valkey      |
+| Tool                           | Needed for                                                                 |
+| ------------------------------ | -------------------------------------------------------------------------- |
+| Go 1.27 or later               | every project                                                              |
+| `make`                         | every project                                                              |
+| Podman or Docker, with Compose | Postgres, MySQL and MariaDB                                                |
+| Podman or Docker               | [Google Cloud](gcp.md), or an [image](server.md#build-an-image) of the app |
+| A C compiler                   | SQLite                                                                     |
+| OpenTofu 1.10 or later         | [Google Cloud](gcp.md)                                                     |
+| `gcloud`                       | [Google Cloud](gcp.md)                                                     |
 
-Install `templ` before you create a project that uses it, since Snowflake runs
-it to build the project:
-
-```sh
-go install github.com/a-h/templ/cmd/templ@latest
-```
-
-Every project can install the rest. Run this inside it:
-
-```sh
-make tools.install
-```
-
-> [!WARNING] Keep templ up to date
-> A new project takes the latest templ library. If your `templ` program is
-> older, the build can fail. See [Errors](errors.md#undefined-templ-names).
+You need the tools for Google Cloud only when you deploy. Go fetches the rest,
+such as `templ`, `sqlc` and `air`, at
+[versions pinned in the project](make.md#tools).

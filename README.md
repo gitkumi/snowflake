@@ -9,7 +9,6 @@ Features:
 
 ## Installation
 
-
 ```sh
 go install github.com/gitkumi/snowflake@latest
 ```
@@ -24,7 +23,18 @@ snowflake new
 
 # cli
 snowflake run acme -d postgres
+
+# to run on Google Cloud: adds the code for the servers and `make deploy`
+snowflake run acme -d postgres --cloud gcp
+
+# the same without a database server: SQLite in a bucket, kept there by Litestream
+snowflake run acme -d sqlite3 --cloud gcp
+
+# with your own module path
+snowflake run acme -d postgres -m github.com/you/acme
 ```
+
+See [what `--cloud gcp` changes](docs/docs/gcp.md#what-it-changes) in a project.
 
 ## Docs
 
@@ -35,33 +45,17 @@ builds them into `site/`:
 make docs
 ```
 
+## Development
+
+```sh
+make test                      # test the generator
+make smoke FLAGS="-d sqlite3"  # generate a project, check it and start it
+```
+
 ## Stack
 
-Snowflake is built with these packages. Make sure to check their documentation.
-
-#### Dev
-
-- [air](https://github.com/air-verse/air)
-
-#### Routing
-
-- [Gin](https://gin-gonic.com/)
-
-#### Database
-
-Supports "sqlite3", "postgres", "mysql", "mariadb"
-
-- [sqlc](https://github.com/sqlc-dev/sqlc)
-- [goose](https://github.com/pressly/goose)
-
-#### HTML
-
-- [templ](https://templ.guide/)
-
-#### Testing
-
-- [gotestsum](https://github.com/gotestyourself/gotestsum)
-
+The docs list [the packages that projects use](docs/index.md#what-it-uses), and
+which part brings each one.
 
 ## Inspired by
 

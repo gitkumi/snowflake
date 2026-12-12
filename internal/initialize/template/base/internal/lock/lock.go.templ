@@ -1,0 +1,278 @@
+// Package lock lets one copy of the app at a time own the database.
+//
+// Litestream copies an SQLite database to a bucket, and two copies of the app
+// that did this at once would overwrite each other's data. The cloud does start
+// a second copy now and then: when you release a new version, or when it moves
+// the app to another machine. So the app holds a lock, which is a small file in
+// the same bucket. The bucket refuses a write that is based on an old version of
+// the file, so two copies cannot both take it.
+package lock
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"time"
+)
+
+const (
+	// ttl is how long the file must stay the same before others may take the
+	// lock. They measure it themselves, so clocks need not agree. This is how
+	// long the app stays down after a crash.
+	ttl = 60 * time.Second
+	// renewEvery is how often the owner writes the file to show it is alive.
+	renewEvery = 20 * time.Second
+	// giveUpAfter is how long the owner goes on when it cannot write. It leaves
+	// time to stop the app before ttl runs out.
+	giveUpAfter = 40 * time.Second
+	// killAfter is when no time is left for that. The owner gets here only if
+	// the whole machine stood still for a while.
+	killAfter = 50 * time.Second
+	// checkEvery is how often everyone reads the file.
+	checkEvery = 3 * time.Second
+	// callTimeout limits one call to the bucket.
+	callTimeout = 10 * time.Second
+	// maxRetired limits how many old versions the file names.
+	maxRetired = 20
+)
+
+var (
+	// ErrAsked means that a newer version of the app wants the lock. Stop the
+	// app, then call Release.
+	ErrAsked = errors.New("a newer version asked for the database")
+	// ErrExpiring means that the bucket cannot be reached, so others may soon
+	// take the lock. Stop the app at once.
+	ErrExpiring = errors.New("the lock cannot be renewed")
+	// ErrTaken means that another copy has the lock, or may have it. Kill the
+	// app: whatever it still writes would damage the other's data.
+	ErrTaken = errors.New("another copy of the app may have the lock")
+
+	// errChanged means that the file is not the version a write was based on.
+	errChanged = errors.New("the lock file changed")
+)
+
+// bucket holds the file. A version of "" stands for no file.
+type bucket interface {
+	read(ctx context.Context) (data []byte, version string, err error)
+	// write returns errChanged if the file is no longer at this version.
+	write(ctx context.Context, data []byte, version string) error
+}
+
+// state is what the file says.
+type state struct {
+	// Owner is the copy that has the lock, or empty if it is free.
+	Owner string `json:"owner"`
+	// Revision is the version of the app that has the lock, or had it last.
+	Revision string `json:"revision"`
+	// Renewed makes every write differ.
+	Renewed time.Time `json:"renewed"`
+	// Next is the version that asked for the lock.
+	Next string `json:"next,omitempty"`
+	// Retired lists the versions that gave way to a newer one. They may not ask
+	// for the lock back, or two versions would take it from each other forever.
+	Retired []string `json:"retired,omitempty"`
+}
+
+// Lock is one copy's claim to the database.
+type Lock struct {
+	bucket   bucket
+	owner    string
+	revision string
+	logger   *slog.Logger
+	renewed  time.Time
+}
+
+// New returns a lock that is not yet held. The owner must be unique to this
+// copy of the app. The revision names its version; if it is empty, the copy
+// waits for its turn and never asks another to stop.
+func New(bucket bucket, owner, revision string, logger *slog.Logger) *Lock {
+	return &Lock{bucket: bucket, owner: owner, revision: revision, logger: logger}
+}
+
+// Acquire waits until this copy has the lock.
+func (l *Lock) Acquire(ctx context.Context) error {
+	var seen string
+	var since time.Time
+	for first := true; ; first = false {
+		current, version, err := l.read(ctx)
+		switch {
+		case err != nil:
+			l.logger.Warn("read lock", "error", err)
+		default:
+			if first || version != seen {
+				seen, since = version, time.Now()
+			}
+			next, want := l.claim(current, time.Since(since) >= ttl)
+			if !want {
+				break
+			}
+			started := time.Now()
+			err := l.write(ctx, next, version)
+			if err == nil && next.Owner == l.owner {
+				l.renewed = started
+				l.logger.Info("took the database lock")
+				return nil
+			}
+			if err == nil {
+				l.logger.Info("asked the older version to stop", "revision", current.Revision)
+			} else if !errors.Is(err, errChanged) {
+				l.logger.Warn("write lock", "error", err)
+			}
+		}
+		if first {
+			l.logger.Info("waiting for the database lock", "owner", current.Owner, "revision", current.Revision)
+		}
+		if err := sleep(ctx, checkEvery); err != nil {
+			return fmt.Errorf("wait for the database lock: %w", err)
+		}
+	}
+}
+
+// claim returns what to write to the file, if anything: that this copy has the
+// lock, or that it wants it.
+func (l *Lock) claim(current state, expired bool) (state, bool) {
+	free := current.Owner == "" && (current.Next == "" || current.Next == l.revision)
+	// A write can arrive although it seemed to fail.
+	ours := current.Owner == l.owner
+	if free || ours || expired {
+		next := state{Owner: l.owner, Revision: l.revision, Renewed: time.Now()}
+		for _, revision := range append(current.Retired, current.Revision) {
+			if revision != "" && revision != l.revision && !slices.Contains(next.Retired, revision) {
+				next.Retired = append(next.Retired, revision)
+			}
+		}
+		next.Retired = next.Retired[max(0, len(next.Retired)-maxRetired):]
+		return next, true
+	}
+
+	newer := l.revision != "" && l.revision != current.Revision && !slices.Contains(current.Retired, l.revision)
+	if current.Owner != "" && current.Next == "" && newer {
+		current.Next = l.revision
+		return current, true
+	}
+	return state{}, false
+}
+
+// Hold keeps the lock until the app must stop, and returns the reason: ErrAsked,
+// ErrExpiring, ErrTaken or the context's own error.
+func (l *Lock) Hold(ctx context.Context) error {
+	for {
+		err := l.checkInTime(ctx)
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case errors.Is(err, ErrAsked), errors.Is(err, ErrTaken):
+			return err
+		case time.Since(l.renewed) >= killAfter:
+			return ErrTaken
+		case time.Since(l.renewed) >= giveUpAfter:
+			return ErrExpiring
+		case err != nil && !errors.Is(err, errChanged):
+			l.logger.Warn("renew lock", "error", err)
+		}
+	}
+}
+
+// checkInTime waits for the next check and does it. It ends at giveUpAfter even
+// if the bucket does not answer, or the app would go on for too long.
+func (l *Lock) checkInTime(ctx context.Context) error {
+	ctx, cancel := context.WithDeadline(ctx, l.renewed.Add(giveUpAfter))
+	defer cancel()
+	if err := sleep(ctx, checkEvery); err != nil {
+		return err
+	}
+	return l.check(ctx)
+}
+
+func (l *Lock) check(ctx context.Context) error {
+	current, version, err := l.read(ctx)
+	if err != nil {
+		return err
+	}
+	if current.Owner != l.owner {
+		return ErrTaken
+	}
+	if current.Next != "" {
+		return ErrAsked
+	}
+	if time.Since(l.renewed) < renewEvery {
+		return nil
+	}
+	current.Renewed = time.Now()
+	if err := l.write(ctx, current, version); err != nil {
+		return err
+	}
+	l.renewed = current.Renewed
+	return nil
+}
+
+// Release frees the lock for the next copy. Call it once nothing writes to the
+// bucket any more.
+func (l *Lock) Release(ctx context.Context) error {
+	for {
+		current, version, err := l.read(ctx)
+		if err != nil {
+			return err
+		}
+		if current.Owner != l.owner {
+			return nil
+		}
+		current.Owner, current.Renewed = "", time.Now()
+		// Another version may ask for the lock between the read and the write.
+		if err := l.write(ctx, current, version); !errors.Is(err, errChanged) {
+			return err
+		}
+	}
+}
+
+func (l *Lock) read(ctx context.Context) (state, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+
+	data, version, err := l.bucket.read(ctx)
+	if err != nil {
+		return state{}, "", fmt.Errorf("read the lock file: %w", err)
+	}
+	var current state
+	if version == "" {
+		return current, "", nil
+	}
+	if err := json.Unmarshal(data, &current); err != nil {
+		return state{}, "", fmt.Errorf("parse the lock file: %w", err)
+	}
+	return current, version, nil
+}
+
+func (l *Lock) write(ctx context.Context, next state, version string) error {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+
+	data, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	err = l.bucket.write(ctx, data, version)
+	if err != nil {
+		// The write may have arrived all the same. The clients try again when a
+		// connection breaks, and then find a new version, which is our own.
+		if stored, _, readErr := l.bucket.read(ctx); readErr == nil && bytes.Equal(stored, data) {
+			return nil
+		}
+	}
+	return err
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

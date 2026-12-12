@@ -1,0 +1,144 @@
+package storage
+
+import (
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+func newTestStorage(t *testing.T) *DevStorage {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	return NewDevStorage(
+		filepath.Join(t.TempDir(), "storage"),
+		"http://localhost:8080/dev/storage/file",
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+}
+
+func mustUpload(t *testing.T, store *DevStorage, key string, body string) {
+	t.Helper()
+	if err := store.Upload(t.Context(), key, strings.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustGet(t *testing.T, store *DevStorage, key string) (string, string) {
+	t.Helper()
+	object, err := store.Get(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer object.Body.Close()
+	content, err := io.ReadAll(object.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(content)) != object.Size {
+		t.Errorf("expected size %d, got %d", len(content), object.Size)
+	}
+	return string(content), object.ContentType
+}
+
+func TestDevStorageKeepsObjects(t *testing.T) {
+	store := newTestStorage(t)
+
+	if _, err := store.Get(t.Context(), "a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// "a" and "a/b.css" could not both exist as plain paths.
+	mustUpload(t, store, "a/b.css", "body {}")
+	mustUpload(t, store, "a", "first")
+	mustUpload(t, store, "a", "second")
+
+	if content, contentType := mustGet(t, store, "a"); content != "second" || contentType != "text/plain; charset=utf-8" {
+		t.Errorf("got %q with type %q", content, contentType)
+	}
+	if _, contentType := mustGet(t, store, "a/b.css"); contentType != "text/css; charset=utf-8" {
+		t.Errorf("expected the type to come from the extension, got %q", contentType)
+	}
+
+	objects, err := store.List(t.Context(), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 2 || objects[0].Key != "a" || objects[1].Key != "a/b.css" {
+		t.Errorf("expected both objects in key order, got %v", objects)
+	}
+
+	for range 2 { // Deleting it again is no error, as with S3.
+		if err := store.Delete(t.Context(), "a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Get(t.Context(), "a"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("expected ErrNotFound after the delete, got %v", err)
+	}
+}
+
+func TestDevStorageStaysInItsFolder(t *testing.T) {
+	store := newTestStorage(t)
+	mustUpload(t, store, "../../escaped.txt", "hello")
+
+	if content, _ := mustGet(t, store, "../../escaped.txt"); content != "hello" {
+		t.Errorf("expected the object back, got %q", content)
+	}
+	entries, err := os.ReadDir(filepath.Dir(store.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("expected nothing outside the folder, got %v", entries)
+	}
+}
+
+func TestDevStorageURLs(t *testing.T) {
+	store := newTestStorage(t)
+	router := gin.New()
+	store.Routes(router.Group("/dev/storage"))
+
+	request := func(method string, address string, body string) *httptest.ResponseRecorder {
+		target, err := url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(method, target.RequestURI(), strings.NewReader(body)))
+		return rec
+	}
+
+	uploadURL, err := store.UploadURL(t.Context(), "pages/a b.html", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := request(http.MethodPut, uploadURL, "<script>alert(1)</script>"); rec.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, rec.Code)
+	}
+
+	downloadURL, err := store.DownloadURL(t.Context(), "pages/a b.html", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := request(http.MethodGet, downloadURL, "")
+	if rec.Code != http.StatusOK || rec.Body.String() != "<script>alert(1)</script>" {
+		t.Fatalf("expected the upload back, got %d %q", rec.Code, rec.Body.String())
+	}
+	// Served inline, the script would run as part of the app.
+	if got := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "attachment") {
+		t.Errorf("expected an attachment, got %q", got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("expected nosniff, got %q", got)
+	}
+}

@@ -3,16 +3,23 @@ package jobs
 import (
 	"context"
 	"database/sql"
-	_ "embed"
+	"embed"
 	"fmt"
+	"io/fs"
 
 	"github.com/earendil-works/absurd/sdks/go/absurd"
 )
 
-// schemaSQL is the Absurd schema, applied to the database on setup.
+// schemaVersion is the Absurd release that schema/absurd.sql comes from. Keep it
+// the same as the version of the SDK in go.mod.
+const schemaVersion = "{{ .AbsurdVersion }}"
+
+// schemaFiles holds the schema for a new database and, in schema/upgrades, the
+// files that bring an older one up to date. Each is named after the releases it
+// goes between, such as 0.5.1-0.6.0.sql.
 //
-//go:embed absurd.sql
-var schemaSQL string
+//go:embed all:schema
+var schemaFiles embed.FS
 
 // Config configures the jobs client.
 type Config struct {
@@ -31,12 +38,10 @@ func New(cfg *Config) (*absurd.Client, error) {
 	})
 }
 
-// Setup installs the Absurd schema and ensures the given queue exists.
-//
-// It is idempotent: the schema is only installed when absent and queue
-// creation is a no-op when the queue already exists.
+// Setup installs or upgrades the Absurd schema and ensures the given queue
+// exists. It is safe to run again.
 func Setup(ctx context.Context, db *sql.DB, queueName string) error {
-	if err := install(ctx, db); err != nil {
+	if err := migrate(ctx, db); err != nil {
 		return err
 	}
 
@@ -48,19 +53,81 @@ func Setup(ctx context.Context, db *sql.DB, queueName string) error {
 	return client.CreateQueue(ctx, queueName)
 }
 
-// install applies the Absurd schema to the database if it is not already present.
-func install(ctx context.Context, db *sql.DB) error {
+// migrate brings the Absurd schema in the database to schemaVersion.
+func migrate(ctx context.Context, db *sql.DB) error {
 	var installed bool
 	if err := db.QueryRowContext(ctx, `SELECT to_regnamespace('absurd') IS NOT NULL`).Scan(&installed); err != nil {
 		return fmt.Errorf("check absurd schema: %w", err)
 	}
-	if installed {
+	if !installed {
+		if err := apply(ctx, db, "schema/absurd.sql"); err != nil {
+			return fmt.Errorf("install absurd schema: %w", err)
+		}
 		return nil
 	}
 
-	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
-		return fmt.Errorf("install absurd schema: %w", err)
+	version, err := installedVersion(ctx, db)
+	if err != nil {
+		return err
+	}
+	for version != schemaVersion {
+		file, err := findUpgrade(schemaFiles, version)
+		if err != nil {
+			return err
+		}
+		if err := apply(ctx, db, file); err != nil {
+			return fmt.Errorf("upgrade absurd schema with %s: %w", file, err)
+		}
+
+		previous := version
+		if version, err = installedVersion(ctx, db); err != nil {
+			return err
+		}
+		if version == previous {
+			return fmt.Errorf("%s left the absurd schema at version %s", file, version)
+		}
 	}
 
 	return nil
+}
+
+func installedVersion(ctx context.Context, db *sql.DB) (string, error) {
+	var version string
+	if err := db.QueryRowContext(ctx, `SELECT absurd.get_schema_version()`).Scan(&version); err != nil {
+		return "", fmt.Errorf("read absurd schema version: %w", err)
+	}
+	return version, nil
+}
+
+// findUpgrade returns the file that upgrades the schema from the given version.
+func findUpgrade(files fs.FS, version string) (string, error) {
+	matches, err := fs.Glob(files, "schema/upgrades/"+version+"-*.sql")
+	if err != nil {
+		return "", fmt.Errorf("find absurd upgrade: %w", err)
+	}
+	if len(matches) != 1 {
+		return "", fmt.Errorf(
+			"the absurd schema is at version %s and the app needs %s: found %d files named %s-*.sql in internal/jobs/schema/upgrades, want 1",
+			version, schemaVersion, len(matches), version,
+		)
+	}
+	return matches[0], nil
+}
+
+// apply runs a file in one transaction, so that a failure changes nothing.
+func apply(ctx context.Context, db *sql.DB, file string) error {
+	content, err := schemaFiles.ReadFile(file)
+	if err != nil {
+		return err
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, string(content)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

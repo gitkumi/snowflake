@@ -1,36 +1,51 @@
 package handlers
 
 import (
+	"log/slog"
+	"mime/multipart"
 	"net/http"
 
-	"{{ .Name }}/internal/storage"
+	"{{ .Module }}/internal/storage"
 
 	"github.com/gin-gonic/gin"
 )
 
-// HandleUploadObject stores an uploaded multipart file under its filename.
+// HandleUploadObject stores an uploaded multipart file under its filename. It
+// passes the file on as it arrives, so a large one does not fill the memory.
 func HandleUploadObject(store storage.Storage) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		fileHeader, err := c.FormFile("file")
+		file, err := findFile(c.Request)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "file is required"})
 			return
 		}
 
-		file, err := fileHeader.Open()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		defer file.Close()
-
-		key, err := store.Upload(c.Request.Context(), fileHeader.Filename, file)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		key := file.FileName()
+		if err := store.Upload(c.Request.Context(), key, file); err != nil {
+			slog.ErrorContext(c.Request.Context(), "failed to upload file", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to upload file"})
 			return
 		}
 
-		c.JSON(http.StatusCreated, gin.H{"key": key})
+		c.JSON(http.StatusCreated, gin.H{"data": gin.H{"key": key}})
+	}
+}
+
+// findFile returns the form's field named file. It skips the fields before it,
+// and returns io.EOF if there is none.
+func findFile(r *http.Request) (*multipart.Part, error) {
+	form, err := r.MultipartReader()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		part, err := form.NextPart()
+		if err != nil {
+			return nil, err
+		}
+		if part.FormName() == "file" && part.FileName() != "" {
+			return part, nil
+		}
 	}
 }
 
@@ -39,10 +54,11 @@ func HandleListObjects(store storage.Storage) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		objects, err := store.List(c.Request.Context(), c.Query("prefix"))
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			slog.ErrorContext(c.Request.Context(), "failed to list files", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list files"})
 			return
 		}
 
-		c.JSON(http.StatusOK, gin.H{"objects": objects})
+		c.JSON(http.StatusOK, gin.H{"data": objects})
 	}
 }

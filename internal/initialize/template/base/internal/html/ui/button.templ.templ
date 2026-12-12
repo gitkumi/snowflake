@@ -1,5 +1,5 @@
 package ui
 
-templ LinkButton(buttonType string, label string, style string, attrs templ.Attributes) {
-	<button type={ buttonType } style={ style } { attrs... }>{ "[" + label + "]" }</button>
+templ LinkButton(buttonType string, label string, attrs templ.Attributes) {
+	<button type={ buttonType } { attrs... }>{ "[" + label + "]" }</button>
 }

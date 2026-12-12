@@ -1,22 +1,69 @@
 package storage
 
 import (
+	"bufio"
 	"context"
-	"mime/multipart"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"path"
 	"time"
 )
+
+// ErrNotFound reports that the store holds no object with that key.
+var ErrNotFound = errors.New("object not found")
 
 // ObjectInfo describes a stored object. It is backend-agnostic so callers do
 // not depend on the underlying storage SDK's types.
 type ObjectInfo struct {
-	Key          string
-	Size         int64
-	LastModified time.Time
+	Key          string    `json:"key"`
+	Size         int64     `json:"size"`
+	LastModified time.Time `json:"last_modified"`
+}
+
+// Object is the content of a stored object. Close Body when done.
+type Object struct {
+	Body        io.ReadCloser
+	ContentType string
+	Size        int64
 }
 
 type Storage interface {
-	Get(ctx context.Context, key string) (string, error)
+	// Get opens an object. It returns ErrNotFound when there is none.
+	Get(ctx context.Context, key string) (*Object, error)
+	// List returns every object whose key starts with prefix, in key order.
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
-	Upload(ctx context.Context, key string, file multipart.File) (string, error)
+	// Upload stores body under key and replaces what was there.
+	Upload(ctx context.Context, key string, body io.Reader) error
+	// Delete removes an object. Deleting one that does not exist is no error.
 	Delete(ctx context.Context, key string) error
+	// DownloadURL returns an address that lets anyone GET the object until it
+	// expires.
+	DownloadURL(ctx context.Context, key string, expires time.Duration) (string, error)
+	// UploadURL returns an address that lets anyone PUT the object until it
+	// expires.
+	UploadURL(ctx context.Context, key string, expires time.Duration) (string, error)
+}
+
+// sniffLen is the most that http.DetectContentType looks at.
+const sniffLen = 512
+
+// detectContentType works out the type from the key's extension or, failing
+// that, from the content. Read the content from the reader it returns, since it
+// has taken the start of body.
+func detectContentType(key string, body io.Reader) (string, io.Reader, error) {
+	if contentType := mime.TypeByExtension(path.Ext(key)); contentType != "" {
+		return contentType, body, nil
+	}
+
+	buffered := bufio.NewReaderSize(body, sniffLen)
+	start, err := buffered.Peek(sniffLen)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", nil, err
+	}
+	if len(start) == 0 {
+		return "application/octet-stream", buffered, nil
+	}
+	return http.DetectContentType(start), buffered, nil
 }

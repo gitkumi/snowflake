@@ -1,0 +1,110 @@
+package db
+
+import (
+	"database/sql"
+	"net/url"
+	"reflect"
+	"testing"
+)
+
+func TestDevChangedColumns(t *testing.T) {
+	columns := []columnInfo{
+		{Name: "id", IsPrimaryKey: true},
+		{Name: "title"},
+		{Name: "body", IsNullable: true},
+		{Name: "data", IsNullable: true},
+	}
+	text := func(s string) sql.NullString { return sql.NullString{String: s, Valid: true} }
+	null := sql.NullString{}
+
+	tests := map[string]struct {
+		body sql.NullString
+		form url.Values
+		want map[string]sql.NullString
+	}{
+		"NULL stays NULL": {
+			null, url.Values{"id": {"1"}, "title": {"one"}, "body": {""}, "_null_body": {"on"}},
+			map[string]sql.NullString{},
+		},
+		"line breaks stay": {
+			text("a\nb"), url.Values{"title": {"one"}, "body": {"a\r\nb"}},
+			map[string]sql.NullString{},
+		},
+		"text to NULL": {
+			text("a"), url.Values{"title": {"one"}, "body": {"a"}, "_null_body": {"on"}},
+			map[string]sql.NullString{"body": null},
+		},
+		"NULL to empty text": {
+			null, url.Values{"title": {"one"}, "body": {""}},
+			map[string]sql.NullString{"body": text("")},
+		},
+		"only what changed": {
+			text("a"), url.Values{"title": {"two"}, "body": {"a"}},
+			map[string]sql.NullString{"title": text("two")},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			current := map[string]sql.NullString{
+				"id": text("1"), "title": text("one"), "body": tt.body, "data": text("\xff"),
+			}
+			if got := devChangedColumns(columns, current, tt.form); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("expected %v, got %v", tt.want, got)
+			}
+		})
+	}
+}
+{{- if eq .Database.String "sqlite3" }}
+
+func TestDevDBWithSQLite(t *testing.T) {
+	db, err := NewDB(t.Context(), &Config{DatabaseConnString: t.TempDir() + "/test.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		CREATE TABLE posts (id INTEGER PRIMARY KEY, body TEXT);
+		INSERT INTO posts (body) VALUES ('one'), (NULL);
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := devInsertRow(db, "posts", []columnInfo{{"{{"}}Name: "body", IsNullable: true{{"}}"}}, nil); err != nil {
+		t.Fatalf("insert a row of defaults: %v", err)
+	}
+
+	tables, err := devListTables(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tables) != 1 || tables[0].RowCount != 3 {
+		t.Errorf("expected posts with 3 rows, got %v", tables)
+	}
+
+	row, err := devSelectRow(db, "posts", map[string]string{"id": "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row["body"].Valid {
+		t.Errorf("expected NULL, got %q", row["body"].String)
+	}
+}
+
+func TestNewDBSetsSQLiteDefaults(t *testing.T) {
+	db, err := NewDB(t.Context(), &Config{DatabaseConnString: t.TempDir() + "/test.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for pragma, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1"} {
+		var got string
+		if err := db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("expected %s to be %s, got %s", pragma, want, got)
+		}
+	}
+}
+{{- end }}

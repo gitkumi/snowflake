@@ -1,17 +1,18 @@
 package db
 
 import (
+	"database/sql"
 	"fmt"
 	"net/url"
 
-	ui "{{ .Name }}/internal/html/ui"
+	ui "{{ .Module }}/internal/html/ui"
 )
 
 type devDBRowsData struct {
 	Table       string
 	Columns     []string
 	ColInfo     []columnInfo
-	Rows        [][]string
+	Rows        [][]sql.NullString
 	HasPK       bool
 	Total       int64
 	Limit       int
@@ -22,7 +23,7 @@ type devDBRowsData struct {
 	HasNext     bool
 }
 
-func devDBRowPKQuery(columns []columnInfo, row []string, colNames []string) string {
+func devDBRowPKQuery(columns []columnInfo, row []sql.NullString, colNames []string) string {
 	q := url.Values{}
 	colMap := make(map[string]int, len(colNames))
 	for i, c := range colNames {
@@ -31,11 +32,19 @@ func devDBRowPKQuery(columns []columnInfo, row []string, colNames []string) stri
 	for _, col := range columns {
 		if col.IsPrimaryKey {
 			if idx, ok := colMap[col.Name]; ok {
-				q.Set(col.Name, row[idx])
+				q.Set(col.Name, row[idx].String)
 			}
 		}
 	}
 	return q.Encode()
+}
+
+templ devDBCell(value sql.NullString, max int) {
+	if value.Valid {
+		{ devTruncateValue(value.String, max) }
+	} else {
+		<span class="null">NULL</span>
+	}
 }
 
 templ devDBRowsPage(data devDBRowsData) {
@@ -69,7 +78,9 @@ templ devDBRowsPage(data devDBRowsData) {
 						for _, row := range data.Rows {
 							<tr>
 								for _, val := range row {
-									<td style="border: 1px solid #000; padding: 4px 8px;">{ devTruncateValue(val, 60) }</td>
+									<td style="border: 1px solid #000; padding: 4px 8px;">
+										@devDBCell(val, 60)
+									</td>
 								}
 								if data.HasPK {
 									<td style="border: 1px solid #000; padding: 4px 8px;">
@@ -86,12 +97,12 @@ templ devDBRowsPage(data devDBRowsData) {
 		if data.Paginated {
 			<div style="display: flex; gap: 12px; align-items: center;">
 				if data.HasPrev {
-					@ui.LinkButton("button", "prev", ui.LinkButtonStyle(false), templ.Attributes{
+					@ui.LinkButton("button", "prev", templ.Attributes{
 						"onclick": fmt.Sprintf("window.location.href='/dev/db/tables/%s?cursor=%s&dir=prev&limit=%d'", url.PathEscape(data.Table), url.QueryEscape(data.FirstCursor), data.Limit),
 					})
 				}
 				if data.HasNext {
-					@ui.LinkButton("button", "next", ui.LinkButtonStyle(false), templ.Attributes{
+					@ui.LinkButton("button", "next", templ.Attributes{
 						"onclick": fmt.Sprintf("window.location.href='/dev/db/tables/%s?cursor=%s&dir=next&limit=%d'", url.PathEscape(data.Table), url.QueryEscape(data.LastCursor), data.Limit),
 					})
 				}

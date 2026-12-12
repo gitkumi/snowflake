@@ -3,11 +3,13 @@ package handlers
 import (
 	"net/http"
 
-	"{{ .Name }}/internal/smtp"
+	"{{ .Module }}/internal/smtp"
 
 	"github.com/gin-gonic/gin"
 )
 
+// HandleSendEmail sends an email from an HTML form, then redirects back to the
+// page. It answers in plain text; JSON endpoints should return "data" or "error".
 func HandleSendEmail(mailer smtp.Mailer) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		to := c.PostForm("to")
@@ -23,6 +25,7 @@ func HandleSendEmail(mailer smtp.Mailer) gin.HandlerFunc {
 			To:      to,
 			Subject: subject,
 			Body:    body,
+			HTML:    c.PostForm("html"),
 		}); err != nil {
 			c.String(http.StatusInternalServerError, "failed to send email")
 			return

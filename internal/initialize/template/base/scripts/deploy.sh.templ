@@ -1,0 +1,47 @@
+#!/bin/sh
+#
+# Builds the app's image{{ if .HasLitestream }}, tries the migrations on a copy of the database{{ else if .HasDatabase }}, runs the migrations{{ end }} and releases it. Run it with
+# `make deploy`, which sets the variables. Create the infrastructure first, with
+# `make infra.apply`.
+
+set -eu
+
+# Each release has its own tag, so you can tell which one is live.
+tag=$(date -u +%Y%m%d-%H%M%S)
+registry="$GCP_REGION-docker.pkg.dev"
+image="$registry/$GCP_PROJECT/$CLOUD_NAME/app:$tag"
+{{- if .HasJobs }}
+
+# Find this out before the migrations run, not halfway through the release.
+if ! gcloud run worker-pools --help >/dev/null 2>&1; then
+	echo "This gcloud does not know worker pools. Run: gcloud components update" >&2
+	exit 1
+fi
+{{- end }}
+
+# Runs a gcloud command in the app's project and region.
+run() {
+	gcloud run "$@" --project="$GCP_PROJECT" --region="$GCP_REGION" --quiet
+}
+
+echo "==> Build $image"
+"$CONTAINER_RUNTIME" build --platform linux/amd64 -t "$image" .
+
+echo "==> Push"
+gcloud auth print-access-token |
+	"$CONTAINER_RUNTIME" login -u oauth2accesstoken --password-stdin "$registry"
+"$CONTAINER_RUNTIME" push "$image"
+{{- if .HasDatabase }}
+
+echo "==> {{ if .HasLitestream }}Try the migrations on a copy of the database{{ else }}Run the migrations{{ end }}"
+run jobs update "$CLOUD_NAME-migrate" --image="$image"
+run jobs execute "$CLOUD_NAME-migrate" --wait
+{{- end }}
+
+echo "==> Release"
+run services update "$CLOUD_NAME" --image="$image"
+{{- if .HasJobs }}
+run worker-pools update "$CLOUD_NAME-worker" --image="$image"
+{{- end }}
+
+echo "==> Live at $(run services describe "$CLOUD_NAME" --format='value(status.url)')"

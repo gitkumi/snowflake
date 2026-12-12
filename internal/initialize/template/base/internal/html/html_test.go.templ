@@ -1,0 +1,35 @@
+package html
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestStaticHandler(t *testing.T) {
+	handler := http.StripPrefix("/static/", StaticHandler())
+	get := func(path string, etag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	first := get("/static/reset.css", "")
+	if first.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, first.Code)
+	}
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected an ETag")
+	}
+	if again := get("/static/reset.css", etag); again.Code != http.StatusNotModified {
+		t.Errorf("expected status %d for a file that has not changed, got %d", http.StatusNotModified, again.Code)
+	}
+	if list := get("/static/", ""); list.Code != http.StatusNotFound {
+		t.Errorf("expected no file list, got status %d", list.Code)
+	}
+}

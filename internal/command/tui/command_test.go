@@ -138,3 +138,28 @@ func TestParseProjectPath(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateProjectPath(t *testing.T) {
+	for input, wantError := range map[string]bool{
+		"./acme":          false,
+		"/tmp/my-project": false,
+		"":                true,
+		"./my app":        true,
+	} {
+		if err := validateProjectPath(input); (err != nil) != wantError {
+			t.Errorf("validateProjectPath(%q) = %v", input, err)
+		}
+	}
+}
+
+func TestValidateModule(t *testing.T) {
+	for input, wantError := range map[string]bool{
+		"":                    false,
+		"github.com/you/acme": false,
+		"bad//mod":            true,
+	} {
+		if err := validateModule(input); (err != nil) != wantError {
+			t.Errorf("validateModule(%q) = %v", input, err)
+		}
+	}
+}

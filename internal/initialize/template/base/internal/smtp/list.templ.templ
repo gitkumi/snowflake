@@ -3,16 +3,16 @@ package smtp
 import (
 	"fmt"
 
-	ui "{{ .Name }}/internal/html/ui"
+	ui "{{ .Module }}/internal/html/ui"
 )
 
-templ mailboxList(emails []StoredEmail) {
+templ mailboxList(emails []StoredEmail, query string) {
 	@layout("Inbox") {
 		<div style="margin-bottom: 12px;">
 			Dev Mailbox ({ fmt.Sprintf("%d", len(emails)) })
-			if len(emails) > 0 {
+			if len(emails) > 0 && query == "" {
 				<form method="POST" action="/dev/mailbox/clear" style="display: inline;">
-					@ui.LinkButton("submit", "clear", ui.LinkButtonStyle(false), templ.Attributes{})
+					@ui.LinkButton("submit", "clear", templ.Attributes{})
 				</form>
 			}
 		</div>
@@ -26,13 +26,23 @@ templ mailboxList(emails []StoredEmail) {
 				@ui.LabeledTextArea("Body", "body", "body", "Write your email content here...", true, templ.Attributes{})
 			</div>
 			<div style="margin-top: 12px;">
-				@ui.LinkButton("submit", "Send", ui.LinkButtonStyle(false), templ.Attributes{})
+				@ui.LabeledTextArea("HTML (optional)", "html", "html", "<p>Write the same email as HTML here...</p>", false, templ.Attributes{})
+			</div>
+			<div style="margin-top: 12px;">
+				@ui.LinkButton("submit", "Send", templ.Attributes{})
 			</div>
 		</form>
 		<hr/>
+		<form method="GET" action="/dev/mailbox" style="margin-top: 12px;">
+			@ui.LabeledInput("Search", "search", "q", "q", "address, subject or text", false, templ.Attributes{"value": query})
+		</form>
 		if len(emails) == 0 {
 			<div style="margin-top: 12px;">
-				No emails yet.
+				if query != "" {
+					No emails match.
+				} else {
+					No emails yet.
+				}
 			</div>
 		} else {
 			for _, email := range emails {

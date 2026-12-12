@@ -1,0 +1,81 @@
+package lock
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+
+	"cloud.google.com/go/storage"
+	"google.golang.org/api/googleapi"
+)
+
+// Bucket keeps the lock in Google Cloud Storage.
+type Bucket struct {
+	client *storage.Client
+	object *storage.ObjectHandle
+}
+
+// NewBucket uses the app's own service account.
+func NewBucket(ctx context.Context, name, key string) (*Bucket, error) {
+	client, err := storage.NewClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("create storage client: %w", err)
+	}
+	return &Bucket{client: client, object: client.Bucket(name).Object(key)}, nil
+}
+
+// Close closes the connections to the bucket.
+func (b *Bucket) Close() error {
+	return b.client.Close()
+}
+
+func (b *Bucket) read(ctx context.Context) ([]byte, string, error) {
+	reader, err := b.object.NewReader(ctx)
+	if errors.Is(err, storage.ErrObjectNotExist) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	defer reader.Close()
+
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, strconv.FormatInt(reader.Attrs.Generation, 10), nil
+}
+
+func (b *Bucket) write(ctx context.Context, data []byte, version string) error {
+	condition := storage.Conditions{DoesNotExist: true}
+	if version != "" {
+		generation, err := strconv.ParseInt(version, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse generation: %w", err)
+		}
+		condition = storage.Conditions{GenerationMatch: generation}
+	}
+
+	writer := b.object.If(condition).NewWriter(ctx)
+	writer.ContentType = "application/json"
+	// Readers must never get an old copy.
+	writer.CacheControl = "no-store"
+	// Send it in one request, and do not set aside a large buffer for it.
+	writer.ChunkSize = 0
+	if _, err := writer.Write(data); err != nil {
+		writer.Close()
+		return changed(err)
+	}
+	return changed(writer.Close())
+}
+
+func changed(err error) error {
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed {
+		return errChanged
+	}
+	return err
+}

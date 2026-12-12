@@ -1,0 +1,182 @@
+// Command start runs the app in the cloud with its SQLite database.
+//
+// The disk there goes when the app stops, so the database lives in a bucket.
+// Before it starts the app, this fetches the database; while the app runs,
+// Litestream sends each change to the bucket. See internal/lock for how it makes
+// sure that only one copy of the app does this.
+//
+// With the argument "rehearse", it runs the migrations on a copy of the database
+// and throws the copy away. `make deploy` does this before each release.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"{{ .Module }}/internal/lock"
+)
+
+const (
+	// lockKey is the lock's place in the bucket. litestream.yml names the
+	// database's, which must not contain it.
+	lockKey = "lock.json"
+	// stopTimeout is how long the app and Litestream get to stop. Cloud Run
+	// kills everything 10 seconds after it asks, so leave time for the lock.
+	stopTimeout = 9 * time.Second
+	// releaseTimeout is how long to try to free the lock. If that fails, the
+	// next copy waits until the lock runs out.
+	releaseTimeout = 5 * time.Second
+)
+
+// serve is what Litestream runs. It stops when this does. Litestream watches
+// the migrations too, so the bucket gets what they change.
+const serve = `sh -c "./migrator up && exec ./main"`
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := run(logger, os.Args[1:]); err != nil {
+		logger.Error("stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(logger *slog.Logger, args []string) error {
+	bucketName, database := os.Getenv("DATABASE_BUCKET"), os.Getenv("DATABASE_CONN_STRING")
+	if bucketName == "" || database == "" {
+		return errors.New("set DATABASE_BUCKET to the bucket and DATABASE_CONN_STRING to the path of the database")
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if len(args) > 0 {
+		if args[0] != "rehearse" {
+			return fmt.Errorf("unknown command %q: want rehearse or nothing", args[0])
+		}
+		return rehearse(ctx, database)
+	}
+
+	bucket, err := lock.NewBucket(ctx, bucketName, lockKey)
+	if err != nil {
+		return fmt.Errorf("open the database's bucket: %w", err)
+	}
+	defer bucket.Close()
+	// Cloud Run starts a new version before it stops the old one, so the new one
+	// must ask the old one to let go of the database.
+	l := lock.New(bucket, rand.Text(), os.Getenv("K_REVISION"), logger)
+	if err := l.Acquire(ctx); err != nil {
+		return err
+	}
+	err = runWithLock(ctx, l, database, logger)
+
+	// Nothing runs any more, so the next copy may start.
+	releaseCtx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	if releaseErr := l.Release(releaseCtx); releaseErr != nil {
+		logger.Warn("release the database lock", "error", releaseErr)
+	}
+	return err
+}
+
+// runWithLock runs the app until it ends, the lock must go or the cloud asks
+// the app to stop. Nothing it started still runs when it returns.
+func runWithLock(ctx context.Context, l *lock.Lock, database string, logger *slog.Logger) error {
+	holdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lost := make(chan error, 1)
+	go func() { lost <- l.Hold(holdCtx) }()
+
+	// The bucket has the newest data, so drop what an earlier run left here.
+	for _, file := range []string{database, database + "-wal", database + "-shm", litestreamDir(database)} {
+		if err := os.RemoveAll(file); err != nil {
+			return fmt.Errorf("delete old data: %w", err)
+		}
+	}
+	if done, err := runProgram(lost, logger, restoreCommand(database)); done || err != nil {
+		return err
+	}
+	_, err := runProgram(lost, logger, []string{"./litestream", "replicate", "-config", "litestream.yml", "-exec", serve})
+	return err
+}
+
+// runProgram runs a program until it ends or something arrives on lost. It
+// reports whether it had to stop the program.
+func runProgram(lost <-chan error, logger *slog.Logger, command []string) (stopped bool, err error) {
+	cmd := exec.Command(command[0], command[1:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	// Give it a group of its own, so that it can be killed with all it started.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return false, fmt.Errorf("start %s: %w", command[0], err)
+	}
+	kill := func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	// If Litestream crashes, this stops the app, whose changes would be lost.
+	defer kill()
+
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+
+	var reason error
+	select {
+	case err := <-ended:
+		if err != nil {
+			return false, fmt.Errorf("run %s: %w", command[0], err)
+		}
+		return false, nil
+	case reason = <-lost:
+	}
+
+	logger.Info("stopping the app", "reason", reason)
+	if errors.Is(reason, lock.ErrTaken) {
+		kill()
+	} else if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		logger.Warn("ask the app to stop", "error", err)
+	}
+	select {
+	case err := <-ended:
+		if err != nil {
+			logger.Warn("the app did not stop cleanly", "error", err)
+		}
+	case <-time.After(stopTimeout):
+		logger.Warn("the app did not stop in time; its last changes may be lost")
+		kill()
+		<-ended
+	}
+
+	if errors.Is(reason, lock.ErrExpiring) || errors.Is(reason, lock.ErrTaken) {
+		return true, reason
+	}
+	return true, nil
+}
+
+// rehearse runs the migrations on a copy of the database.
+func rehearse(ctx context.Context, database string) error {
+	for _, command := range [][]string{restoreCommand(database), {"./migrator", "up"}} {
+		cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("run %s: %w", command[0], err)
+		}
+	}
+	return nil
+}
+
+// restoreCommand fetches the database. Before the first release there is none,
+// and the migrations create it.
+func restoreCommand(database string) []string {
+	return []string{"./litestream", "restore", "-config", "litestream.yml", "-if-replica-exists", database}
+}
+
+// litestreamDir is where Litestream keeps its notes on a database.
+func litestreamDir(database string) string {
+	return filepath.Join(filepath.Dir(database), "."+filepath.Base(database)+"-litestream")
+}

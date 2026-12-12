@@ -1,11 +1,22 @@
 # --- Build stage ---
-FROM golang:1.26-alpine AS builder
+{{- if .CrossCompiles }}
+# Build on your own machine's platform and compile for the cloud's. The other
+# way round, an ARM machine would have to emulate the compiler. Docker without
+# its buildx plugin does not set BUILDPLATFORM, so it takes the default.
+FROM --platform=${BUILDPLATFORM:-linux/amd64} golang:1.27-alpine AS builder
+ARG TARGETARCH
+{{- else }}
+FROM golang:1.27-alpine AS builder
+{{- end }}
 
 # Install git (if needed by go modules)
 RUN apk add --no-cache git
 {{- if eq .Database.String "sqlite3" }}
 # sqlite3 driver requires cgo
 RUN apk add --no-cache gcc musl-dev
+ENV CGO_ENABLED=1
+{{- else }}
+ENV CGO_ENABLED=0
 {{- end }}
 
 WORKDIR /app
@@ -13,19 +24,31 @@ WORKDIR /app
 # Copy go module files first to leverage cache
 COPY go.mod go.sum ./
 RUN go mod download
+{{- if .Templ }}
+# Compile templ here, so that a change to the code does not compile it again
+RUN go tool templ version
+{{- end }}
 
 # Copy the rest of the code
 COPY . .
 
+{{- if .Templ }}
+
+# Git ignores the code templ writes, so write it here
+RUN go tool templ generate
+{{- end }}
+
 # Build the binary
-{{- if eq .Database.String "sqlite3" }}
-RUN CGO_ENABLED=1 GOOS=linux go build -ldflags="-s -w" -o bin/main ./cmd/app
-{{- else }}
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o bin/main ./cmd/app
+RUN GOOS=linux {{ if .CrossCompiles }}GOARCH=$TARGETARCH {{ end }}go build -ldflags="-s -w" -o bin/main ./cmd/app
+{{- if .HasDatabase }}
+RUN GOOS=linux {{ if .CrossCompiles }}GOARCH=$TARGETARCH {{ end }}go build -ldflags="-s -w" -o bin/migrator ./cmd/migrator
+{{- end }}
+{{- if .HasLitestream }}
+RUN GOOS=linux go build -ldflags="-s -w" -o bin/start ./cmd/start
 {{- end }}
 
 # --- Runtime stage ---
-FROM alpine:3.23 AS server
+FROM alpine:3.25 AS server
 
 # Add a non-root user for security
 RUN adduser -D -g '' appuser
@@ -41,10 +64,24 @@ WORKDIR /app
 
 # Copy the compiled binary from the build stage
 COPY --from=builder /app/bin/main .
+{{- if .HasDatabase }}
+# Run the migrations with: ./migrator up
+COPY --from=builder /app/bin/migrator .
+{{- end }}
+{{- if .HasLitestream }}
+
+# The app's database. The disk goes when the app stops, so ./start fetches the
+# database from a bucket and has Litestream send the changes back.
+ENV DATABASE_CONN_STRING=/app/data/app.db
+RUN mkdir data && chown appuser data
+COPY --from=docker.io/litestream/litestream:0.5.20 /usr/local/bin/litestream .
+COPY --from=builder /app/bin/start .
+COPY litestream.yml .
+{{- end }}
 
 # Run as non-root
 USER appuser
 
 EXPOSE 8080
 
-CMD ["./main"]
+CMD ["{{ if .HasLitestream }}./start{{ else }}./main{{ end }}"]

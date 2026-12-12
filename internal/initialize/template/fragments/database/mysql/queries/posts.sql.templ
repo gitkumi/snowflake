@@ -1,0 +1,11 @@
+-- name: ListPosts :many
+SELECT * FROM posts
+ORDER BY id DESC;
+
+-- name: GetPost :one
+SELECT * FROM posts
+WHERE id = ?;
+
+-- name: CreatePost :execlastid
+INSERT INTO posts (title, body)
+VALUES (?, ?);

@@ -1,0 +1,8 @@
+-- name: ListPosts :many
+SELECT * FROM posts
+ORDER BY id DESC;
+
+-- name: CreatePost :one
+INSERT INTO posts (title, body)
+VALUES (?, ?)
+RETURNING *;

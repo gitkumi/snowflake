@@ -2,7 +2,6 @@ package run
 
 import (
 	"fmt"
-	"log"
 
 	"github.com/gitkumi/snowflake/internal/initialize"
 	"github.com/spf13/cobra"
@@ -11,9 +10,10 @@ import (
 func Command() *cobra.Command {
 	var (
 		quiet               bool
+		module              string
 		database            string
-		keyValueStore       string
 		jobProcessor        string
+		cloud               string
 		containerRuntime    string
 		outputDir           string
 		git                 bool
@@ -23,40 +23,22 @@ func Command() *cobra.Command {
 		devDBDashboard      bool
 		devMailboxDashboard bool
 		devStorageDashboard bool
+		devJobsDashboard    bool
 	)
 
 	cmd := &cobra.Command{
-		Use:   "run",
+		Use:   "run <name>",
 		Short: "Create a new project using command-line flags",
 		Args:  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			dbEnum, err := initialize.ParseDatabase(database)
-			if err != nil {
-				log.Fatal(err)
-			}
-
-			containerRuntimeEnum, err := initialize.ParseContainerRuntime(containerRuntime)
-			if err != nil {
-				log.Fatal(err)
-			}
-
-			kvsEnum, err := initialize.ParseKeyValueStore(keyValueStore)
-			if err != nil {
-				log.Fatal(err)
-			}
-
-			jobProcessorEnum, err := initialize.ParseJobProcessor(jobProcessor)
-			if err != nil {
-				log.Fatal(err)
-			}
-
-			err = initialize.Run(&initialize.Config{
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return initialize.Run(&initialize.Config{
 				Quiet:               quiet,
 				Name:                args[0],
-				Database:            dbEnum,
-				KeyValueStore:       kvsEnum,
-				JobProcessor:        jobProcessorEnum,
-				ContainerRuntime:    containerRuntimeEnum,
+				Module:              module,
+				Database:            initialize.Database(database),
+				JobProcessor:        initialize.JobProcessor(jobProcessor),
+				Cloud:               initialize.Cloud(cloud),
+				ContainerRuntime:    initialize.ContainerRuntime(containerRuntime),
 				Git:                 git,
 				OutputDir:           outputDir,
 				SMTP:                smtp,
@@ -65,26 +47,26 @@ func Command() *cobra.Command {
 				DevDBDashboard:      devDBDashboard,
 				DevMailboxDashboard: devMailboxDashboard,
 				DevStorageDashboard: devStorageDashboard,
+				DevJobsDashboard:    devJobsDashboard,
 			})
-			if err != nil {
-				log.Fatal(err.Error())
-			}
 		},
 	}
 
 	cmd.Flags().StringVarP(&database, "database", "d", "none", fmt.Sprintf("Database type %v", initialize.AllDatabases))
 	cmd.Flags().StringVarP(&containerRuntime, "container", "c", "podman", fmt.Sprintf("Container runtime %v", initialize.AllContainerRuntimes))
 	cmd.Flags().StringVarP(&outputDir, "output", "o", "", "Output directory for the generated project")
+	cmd.Flags().StringVarP(&module, "module", "m", "", "Go module path, such as github.com/you/acme (default: the project name)")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "Disable project generation messages")
 	cmd.Flags().BoolVar(&git, "git", true, "Initialize git")
-	cmd.Flags().StringVar(&keyValueStore, "kvs", "none", fmt.Sprintf("Key-value store %v", initialize.AllKeyValueStores))
 	cmd.Flags().StringVar(&jobProcessor, "jobs", "none", fmt.Sprintf("Job processor, postgres only %v", initialize.AllJobProcessors))
+	cmd.Flags().StringVar(&cloud, "cloud", "none", fmt.Sprintf("Cloud to run on; gcp adds infra/, make deploy and a secret manager %v", initialize.AllClouds))
 	cmd.Flags().BoolVar(&smtp, "smtp", false, "Add SMTP")
-	cmd.Flags().BoolVar(&storage, "storage", false, "Add Storage (S3)")
+	cmd.Flags().BoolVar(&storage, "storage", false, "Add Storage (Google Cloud Storage with --cloud gcp, else S3)")
 	cmd.Flags().BoolVar(&templ, "templ", false, "Add HTML (templ)")
 	cmd.Flags().BoolVar(&devDBDashboard, "dev-db-dashboard", false, "Add dev database dashboard")
 	cmd.Flags().BoolVar(&devMailboxDashboard, "dev-mailbox-dashboard", false, "Add dev mailbox dashboard")
 	cmd.Flags().BoolVar(&devStorageDashboard, "dev-storage-dashboard", false, "Add dev storage dashboard")
+	cmd.Flags().BoolVar(&devJobsDashboard, "dev-jobs-dashboard", false, "Add dev jobs dashboard")
 
 	return cmd
 }

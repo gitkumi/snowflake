@@ -4,31 +4,34 @@
   "sections": [
     {
       "title": "Start",
-      "pages": ["", "docs/install", "docs/first-app"]
+      "pages": ["", "docs/install", "docs/new"]
     },
     {
-      "title": "Create",
-      "pages": ["docs/new", "docs/layout", "docs/resources"]
-    },
-    {
-      "title": "Features",
+      "title": "Build",
       "pages": [
+        "docs/add-feature",
+        "docs/layout",
         "docs/database",
+        "docs/html",
         "docs/jobs",
-        "docs/key-value",
         "docs/email",
         "docs/storage",
-        "docs/html",
+        "docs/secrets",
         "docs/dashboards"
       ]
     },
     {
       "title": "Ship",
-      "pages": ["docs/deploy"]
+      "pages": [
+        "docs/go-live",
+        "docs/gcp",
+        "docs/sqlite-cloud",
+        "docs/server"
+      ]
     },
     {
       "title": "Reference",
-      "pages": ["docs/cli", "docs/make", "docs/env", "docs/errors"]
+      "pages": ["docs/make", "docs/env"]
     }
   ]
 }

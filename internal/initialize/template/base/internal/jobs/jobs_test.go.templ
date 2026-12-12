@@ -1,0 +1,36 @@
+package jobs
+
+import (
+	"strings"
+	"testing"
+	"testing/fstest"
+)
+
+func TestSchemaVersionMatchesSchema(t *testing.T) {
+	schema, err := schemaFiles.ReadFile("schema/absurd.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "select '" + schemaVersion + "'::text"; !strings.Contains(string(schema), want) {
+		t.Errorf("schema/absurd.sql is not from release %s", schemaVersion)
+	}
+}
+
+func TestFindUpgrade(t *testing.T) {
+	files := fstest.MapFS{
+		"schema/upgrades/0.5.1-0.6.0.sql": {},
+		"schema/upgrades/0.6.0-0.7.0.sql": {},
+	}
+
+	got, err := findUpgrade(files, "0.5.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "schema/upgrades/0.5.1-0.6.0.sql"; got != want {
+		t.Errorf("expected %s, got %s", want, got)
+	}
+
+	if _, err := findUpgrade(files, "0.4.0"); err == nil || !strings.Contains(err.Error(), "0.4.0-*.sql") {
+		t.Errorf("expected an error naming the missing file, got %v", err)
+	}
+}

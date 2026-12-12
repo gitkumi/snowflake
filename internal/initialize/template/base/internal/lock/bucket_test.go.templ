@@ -1,0 +1,48 @@
+package lock
+
+import (
+	"errors"
+	"testing"
+)
+
+// testBucket checks what the lock needs from a bucket: a write that is based on
+// an old version of the file must fail, or two copies of the app could both take
+// the lock.
+func testBucket(t *testing.T, bucket bucket) {
+	t.Helper()
+	read := func(want string) string {
+		t.Helper()
+		data, version, err := bucket.read(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != want {
+			t.Errorf("read %q, want %q", data, want)
+		}
+		return version
+	}
+
+	if version := read(""); version != "" {
+		t.Errorf("a missing file has version %q, want none", version)
+	}
+	if err := bucket.write(t.Context(), []byte("first"), ""); err != nil {
+		t.Fatal(err)
+	}
+	first := read("first")
+	if first == "" {
+		t.Fatal("the file has no version")
+	}
+	if err := bucket.write(t.Context(), []byte("other"), ""); !errors.Is(err, errChanged) {
+		t.Errorf("a second first write gave %v, want errChanged", err)
+	}
+
+	if err := bucket.write(t.Context(), []byte("second"), first); err != nil {
+		t.Fatal(err)
+	}
+	if err := bucket.write(t.Context(), []byte("other"), first); !errors.Is(err, errChanged) {
+		t.Errorf("a write based on an old version gave %v, want errChanged", err)
+	}
+	if second := read("second"); second == first {
+		t.Error("the write did not change the version")
+	}
+}

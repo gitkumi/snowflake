@@ -2,15 +2,22 @@ package smtp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/textproto"
 	"time"
 
 	"github.com/wneessen/go-mail"
 )
 
+// A request may wait for an email to go out, so all the attempts together must
+// end well before the server's write timeout of 15 seconds.
 const (
-	defaultTimeout = 10 * time.Second
-	maxAttempts    = 5
+	sendTimeout    = 10 * time.Second
+	attemptTimeout = 5 * time.Second
+	maxAttempts    = 3
 	initialBackoff = time.Second
 )
 
@@ -28,13 +35,20 @@ type SMTPMailerConfig struct {
 }
 
 func NewSMTPMailer(cfg *SMTPMailerConfig) (*SMTPMailer, error) {
-	client, err := mail.NewClient(cfg.Host,
-		mail.WithTimeout(defaultTimeout),
-		mail.WithSMTPAuth(mail.SMTPAuthLogin),
+	options := []mail.Option{
+		mail.WithTimeout(attemptTimeout),
 		mail.WithPort(cfg.Port),
-		mail.WithUsername(cfg.Username),
-		mail.WithPassword(cfg.Password),
-	)
+	}
+	// Some relays know their senders by address and take no login.
+	if cfg.Username != "" {
+		options = append(options,
+			mail.WithSMTPAuth(mail.SMTPAuthLogin),
+			mail.WithUsername(cfg.Username),
+			mail.WithPassword(cfg.Password),
+		)
+	}
+
+	client, err := mail.NewClient(cfg.Host, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -42,6 +56,8 @@ func NewSMTPMailer(cfg *SMTPMailerConfig) (*SMTPMailer, error) {
 	return &SMTPMailer{client: client, from: cfg.From}, nil
 }
 
+// Send delivers an email. It tries again when the server is out of reach or asks
+// for patience, but not when it refuses the email, since it would refuse again.
 func (m *SMTPMailer) Send(ctx context.Context, email Email) error {
 	message := mail.NewMsg()
 	if err := message.From(m.from); err != nil {
@@ -52,24 +68,61 @@ func (m *SMTPMailer) Send(ctx context.Context, email Email) error {
 	}
 	message.Subject(email.Subject)
 	message.SetBodyString(mail.TypeTextPlain, email.Body)
+	if email.HTML != "" {
+		message.AddAlternativeString(mail.TypeTextHTML, email.HTML)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
+	defer cancel()
 
 	backoff := initialBackoff
-
-	var err error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err = m.client.DialAndSendWithContext(ctx, message); err == nil {
+	for attempt := 1; ; attempt++ {
+		err := m.deliver(ctx, message)
+		if err == nil {
 			return nil
 		}
-		if attempt == maxAttempts {
-			break
+		if attempt == maxAttempts || !isTemporary(err) {
+			return fmt.Errorf("send email, attempt %d: %w", attempt, err)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("send email, attempt %d: %w", attempt, errors.Join(ctx.Err(), err))
 		case <-time.After(backoff):
 			backoff *= 2
 		}
 	}
+}
 
-	return fmt.Errorf("send email after %d attempts: %w", maxAttempts, err)
+func (m *SMTPMailer) deliver(ctx context.Context, message *mail.Msg) error {
+	client, err := m.client.DialToSMTPClientWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = m.client.CloseWithSMTPClient(client) }()
+
+	// The server can accept the email and then drop the connection. An error from
+	// that must not count as a failure, or the email would go out twice.
+	if err := m.client.SendWithSMTPClient(client, message); err != nil && !message.IsDelivered() {
+		return err
+	}
+	return nil
+}
+
+// isTemporary reports whether the same email could succeed later.
+func isTemporary(err error) bool {
+	var sendErr *mail.SendError
+	if errors.As(err, &sendErr) {
+		return sendErr.IsTemp()
+	}
+	// In SMTP, codes from 400 mean "try again" and codes from 500 mean "no".
+	var replyErr *textproto.Error
+	if errors.As(err, &replyErr) {
+		return replyErr.Code < 500
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, io.EOF)
 }

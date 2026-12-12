@@ -1,18 +1,78 @@
 package html
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
+	"io"
 	"io/fs"
 	"log"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/a-h/templ"
+	"github.com/gin-gonic/gin"
 )
 
 //go:embed all:static
 var staticFS embed.FS
 
-var StaticFS = func() fs.FS {
-	sub, err := fs.Sub(staticFS, "static")
+// Render writes a page. It renders to memory first, so that an error gives a
+// clean 500 and not half a page with a 200.
+func Render(c *gin.Context, status int, page templ.Component) {
+	var body bytes.Buffer
+	if err := page.Render(c.Request.Context(), &body); err != nil {
+		slog.ErrorContext(c.Request.Context(), "failed to render page", "path", c.Request.URL.Path, "error", err)
+		c.String(http.StatusInternalServerError, "failed to render page")
+		return
+	}
+	c.Data(status, "text/html; charset=utf-8", body.Bytes())
+}
+
+// StaticHandler serves the files in static by name.
+//
+// Embedded files have no modification time, so it tags each with a hash of its
+// content. Browsers keep a copy, ask whether it is still good and download the
+// file again only after it changes.
+func StaticHandler() http.Handler {
+	etags := map[string]string{}
+	root, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		log.Fatal("html: embedded static fs: ", err)
 	}
-	return sub
-}()
+	err = fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		content, err := fs.ReadFile(root, name)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(content)
+		etags[name] = `"` + hex.EncodeToString(sum[:16]) + `"`
+		return nil
+	})
+	if err != nil {
+		log.Fatal("html: read embedded static files: ", err)
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		etag, ok := etags[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		content, err := root.Open(r.URL.Path)
+		if err != nil {
+			http.Error(w, "failed to open file", http.StatusInternalServerError)
+			return
+		}
+		defer content.Close()
+
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", etag)
+		http.ServeContent(w, r, r.URL.Path, time.Time{}, content.(io.ReadSeeker))
+	})
+}

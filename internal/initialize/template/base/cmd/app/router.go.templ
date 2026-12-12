@@ -3,11 +3,14 @@ package main
 import (
 	"log/slog"
 	"time"
-{{- if .Templ }}
 	"net/http"
-	"{{ .Name }}/internal/html"
+{{- if .Templ }}
+	"{{ .Module }}/internal/html"
 {{- end }}
-	"{{ .Name }}/cmd/app/handlers"
+	"{{ .Module }}/cmd/app/handlers"
+{{- if .HasDatabase }}
+	"{{ .Module }}/cmd/app/repo"
+{{- end }}
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 )
@@ -19,26 +22,32 @@ func (s *server) newRouter() *gin.Engine {
 	router := gin.New()
 	router.Use(requestLogger(s.logger), gin.Recovery())
 
-	// cors.Default allows all origins; tighten this before going to production.
-	router.Use(cors.Default())
-
 {{- if .Templ }}
-	router.StaticFS("/static", http.FS(html.StaticFS))
+	static := gin.WrapH(http.StripPrefix("/static/", html.StaticHandler()))
+	router.GET("/static/*path", static)
+	router.HEAD("/static/*path", static)
 	router.GET("/", handlers.HandleIndex())
 {{- end }}
 
-	api := router.Group("/api")
-	{
-		api.GET("/health", handlers.HandleHealth(handlers.HealthDependencies{
+	router.GET("/health", handlers.HandleHealth(handlers.HealthDependencies{
 {{- if ne .Database.String "none" }}
-			DB: s.db,
+		DB: s.db,
 {{- end }}
-{{- if eq .KeyValueStore "redis" }}
-			Redis: s.redis,
-{{- else if eq .KeyValueStore "valkey" }}
-			Valkey: s.valkey,
+	}))
+
+	// Other sites may read the API only, not the pages. cors.Default allows all
+	// origins; tighten this before going to production.
+	api := router.Group("/api", cors.Default())
+	{
+		// Gin runs a group's middleware only on a route that matches, so the
+		// preflight requests that cors answers need a route of their own.
+		api.OPTIONS("/*path", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+{{- if .HasDatabase }}
+
+		queries := repo.New(s.db)
+		api.GET("/posts", handlers.HandleListPosts(queries))
+		api.POST("/posts", handlers.HandleCreatePost(queries))
 {{- end }}
-		}))
 {{- if .HasJobs }}
 		api.POST("/jobs/example", handlers.HandleEnqueueExampleJob(s.jobs))
 {{- end }}

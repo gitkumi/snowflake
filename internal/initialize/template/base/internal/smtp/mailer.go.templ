@@ -5,7 +5,11 @@ import "context"
 type Email struct {
 	To      string
 	Subject string
-	Body    string
+	// Body is the plain text.
+	Body string
+	// HTML is the same message as a web page. It is optional: without it the
+	// email is plain text only.
+	HTML string
 }
 
 type Mailer interface {

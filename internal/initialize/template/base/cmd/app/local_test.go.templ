@@ -1,0 +1,43 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+)
+
+func TestLocalOnly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/dev/db/query", localOnly(), func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	tests := []struct {
+		name   string
+		host   string
+		header http.Header
+		want   int
+	}{
+		{"no browser", "localhost:8080", nil, http.StatusOK},
+		{"IP address", "127.0.0.1:8080", nil, http.StatusOK},
+		{"same origin", "localhost:8080", http.Header{"Sec-Fetch-Site": {"same-origin"}}, http.StatusOK},
+		{"other site", "localhost:8080", http.Header{"Sec-Fetch-Site": {"cross-site"}}, http.StatusForbidden},
+		{"other origin in an old browser", "localhost:8080", http.Header{"Origin": {"https://evil.example"}}, http.StatusForbidden},
+		{"other domain that points here", "evil.example:8080", http.Header{"Sec-Fetch-Site": {"same-origin"}}, http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/dev/db/query", nil)
+			req.Host = tt.host
+			if tt.header != nil {
+				req.Header = tt.header
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tt.want {
+				t.Errorf("expected status %d, got %d", tt.want, rec.Code)
+			}
+		})
+	}
+}

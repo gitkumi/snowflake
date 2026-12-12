@@ -2,20 +2,24 @@ package storage
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
-	"mime/multipart"
-	"os"
-	"path"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 type S3Storage struct {
-	client *s3.Client
-	bucket string
+	client   *s3.Client
+	presign  *s3.PresignClient
+	transfer *transfermanager.Client
+	bucket   string
 }
 
 type S3StorageConfig struct {
@@ -27,111 +31,141 @@ type S3StorageConfig struct {
 }
 
 // NewS3Storage builds the S3 client once and reuses it for all operations.
+// Without keys, it finds its credentials as the AWS CLI does.
 func NewS3Storage(ctx context.Context, cfg *S3StorageConfig) (*S3Storage, error) {
-	awsCfg, err := config.LoadDefaultConfig(ctx,
-		config.WithRegion(cfg.Region),
-		config.WithCredentialsProvider(
+	options := []func(*config.LoadOptions) error{config.WithRegion(cfg.Region)}
+	if cfg.AccessKey != "" {
+		options = append(options, config.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, ""),
-		),
-	)
+		))
+	}
+	awsCfg, err := config.LoadDefaultConfig(ctx, options...)
 	if err != nil {
 		return nil, err
+	}
+
+	// Many services that copy the S3 API do not support all of its checksums, and
+	// fail large uploads that use them. Send those to AWS only.
+	checksums := aws.RequestChecksumCalculationWhenSupported
+	if cfg.EndpointURL != "" {
+		checksums = aws.RequestChecksumCalculationWhenRequired
 	}
 
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		if cfg.EndpointURL != "" {
 			o.BaseEndpoint = aws.String(cfg.EndpointURL)
+			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 		}
+		o.RequestChecksumCalculation = checksums
 		o.UsePathStyle = true
 	})
+	transfer := transfermanager.New(client, func(o *transfermanager.Options) {
+		o.RequestChecksumCalculation = checksums
+	})
 
-	return &S3Storage{client: client, bucket: cfg.Bucket}, nil
+	return &S3Storage{
+		client:   client,
+		presign:  s3.NewPresignClient(client),
+		transfer: transfer,
+		bucket:   cfg.Bucket,
+	}, nil
 }
 
-func createLocalPath(keys ...string) (string, error) {
-	localPath := os.TempDir()
-	for _, key := range keys {
-		localPath = path.Join(localPath, key)
-	}
-
-	if err := os.MkdirAll(path.Dir(localPath), 0o755); err != nil {
-		return "", err
-	}
-
-	return localPath, nil
-}
-
-func (s *S3Storage) Get(ctx context.Context, key string) (string, error) {
-	localPath, err := createLocalPath(key)
-	if err != nil {
-		return "", err
-	}
-
+func (s *S3Storage) Get(ctx context.Context, key string) (*Object, error) {
 	object, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &s.bucket,
 		Key:    &key,
 	})
 	if err != nil {
-		return "", err
-	}
-	defer object.Body.Close()
-
-	content, err := io.ReadAll(object.Body)
-	if err != nil {
-		return "", err
+		var noSuchKey *types.NoSuchKey
+		if errors.As(err, &noSuchKey) {
+			return nil, fmt.Errorf("get %q: %w", key, ErrNotFound)
+		}
+		return nil, fmt.Errorf("get %q: %w", key, err)
 	}
 
-	if err := os.WriteFile(localPath, content, 0o644); err != nil {
-		return "", err
-	}
-
-	return localPath, nil
+	return &Object{
+		Body:        object.Body,
+		ContentType: aws.ToString(object.ContentType),
+		Size:        aws.ToInt64(object.ContentLength),
+	}, nil
 }
 
 func (s *S3Storage) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	resp, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+	// S3 returns at most 1,000 objects at a time.
+	pages := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket: &s.bucket,
 		Prefix: &prefix,
 	})
-	if err != nil {
-		return nil, err
-	}
 
-	objects := make([]ObjectInfo, 0, len(resp.Contents))
-	for _, obj := range resp.Contents {
-		info := ObjectInfo{}
-		if obj.Key != nil {
-			info.Key = *obj.Key
+	objects := []ObjectInfo{}
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list %q: %w", prefix, err)
 		}
-		if obj.Size != nil {
-			info.Size = *obj.Size
+		for _, object := range page.Contents {
+			objects = append(objects, ObjectInfo{
+				Key:          aws.ToString(object.Key),
+				Size:         aws.ToInt64(object.Size),
+				LastModified: aws.ToTime(object.LastModified),
+			})
 		}
-		if obj.LastModified != nil {
-			info.LastModified = *obj.LastModified
-		}
-		objects = append(objects, info)
 	}
 
 	return objects, nil
 }
 
-func (s *S3Storage) Upload(ctx context.Context, key string, file multipart.File) (string, error) {
-	if _, err := s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: &s.bucket,
-		Body:   file,
-		Key:    &key,
-	}); err != nil {
-		return "", err
+// Upload sends a large body in parts, so it never holds all of it in memory.
+func (s *S3Storage) Upload(ctx context.Context, key string, body io.Reader) error {
+	contentType, body, err := detectContentType(key, body)
+	if err != nil {
+		return fmt.Errorf("read %q: %w", key, err)
 	}
 
-	return key, nil
+	if _, err := s.transfer.UploadObject(ctx, &transfermanager.UploadObjectInput{
+		Bucket:      &s.bucket,
+		Key:         &key,
+		Body:        body,
+		ContentType: &contentType,
+	}); err != nil {
+		return fmt.Errorf("upload %q: %w", key, err)
+	}
+
+	return nil
 }
 
 func (s *S3Storage) Delete(ctx context.Context, key string) error {
-	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: &s.bucket,
 		Key:    &key,
-	})
+	}); err != nil {
+		return fmt.Errorf("delete %q: %w", key, err)
+	}
 
-	return err
+	return nil
+}
+
+func (s *S3Storage) DownloadURL(ctx context.Context, key string, expires time.Duration) (string, error) {
+	request, err := s.presign.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: &s.bucket,
+		Key:    &key,
+	}, s3.WithPresignExpires(expires))
+	if err != nil {
+		return "", fmt.Errorf("sign download of %q: %w", key, err)
+	}
+
+	return request.URL, nil
+}
+
+func (s *S3Storage) UploadURL(ctx context.Context, key string, expires time.Duration) (string, error) {
+	request, err := s.presign.PresignPutObject(ctx, &s3.PutObjectInput{
+		Bucket: &s.bucket,
+		Key:    &key,
+	}, s3.WithPresignExpires(expires))
+	if err != nil {
+		return "", fmt.Errorf("sign upload of %q: %w", key, err)
+	}
+
+	return request.URL, nil
 }

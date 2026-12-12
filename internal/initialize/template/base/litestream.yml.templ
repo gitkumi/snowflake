@@ -1,0 +1,17 @@
+# Litestream copies the database to a bucket while the app runs. cmd/start runs
+# it and sets nothing here; the variables come from infra/.
+logging:
+  type: json
+
+# Keep a full copy of each of the last 7 days, and the changes between them. You
+# can go back to any moment in that time.
+snapshot:
+  interval: 24h
+  retention: 168h
+
+dbs:
+  - path: ${DATABASE_CONN_STRING}
+    replica:
+      type: gs
+      bucket: ${DATABASE_BUCKET}
+      path: app.db

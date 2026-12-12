@@ -1,0 +1,158 @@
+package storage
+
+import (
+	"crypto/md5"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeS3 stands in for a bucket named files. It lists two objects at a time.
+type fakeS3 struct {
+	mu      sync.Mutex
+	objects map[string]fakeObject
+}
+
+type fakeObject struct {
+	body        []byte
+	contentType string
+}
+
+func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	key, ok := strings.CutPrefix(r.URL.Path, "/files/")
+	if !ok && r.URL.Path != "/files" {
+		http.Error(w, "unknown bucket", http.StatusBadRequest)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+		f.list(w, r.URL.Query())
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		object, ok := f.objects[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "<Error><Code>NoSuchKey</Code></Error>")
+			return
+		}
+		w.Header().Set("Content-Type", object.contentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(object.body)))
+		_, _ = w.Write(object.body)
+	case http.MethodPut:
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.objects[key] = fakeObject{body, r.Header.Get("Content-Type")}
+		w.Header().Set("ETag", fmt.Sprintf(`"%x"`, md5.Sum(body)))
+	case http.MethodDelete:
+		delete(f.objects, key)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "unexpected request", http.StatusNotImplemented)
+	}
+}
+
+func (f *fakeS3) list(w http.ResponseWriter, query url.Values) {
+	type item struct {
+		Key          string
+		Size         int
+		LastModified string
+	}
+	var page struct {
+		XMLName               xml.Name `xml:"ListBucketResult"`
+		IsTruncated           bool
+		NextContinuationToken string
+		Contents              []item
+	}
+	for _, key := range slices.Sorted(maps.Keys(f.objects)) {
+		if !strings.HasPrefix(key, query.Get("prefix")) || key <= query.Get("continuation-token") {
+			continue
+		}
+		if len(page.Contents) == 2 {
+			page.IsTruncated = true
+			page.NextContinuationToken = page.Contents[1].Key
+			break
+		}
+		page.Contents = append(page.Contents, item{key, len(f.objects[key].body), time.Now().UTC().Format(time.RFC3339)})
+	}
+	_ = xml.NewEncoder(w).Encode(page)
+}
+
+func newTestS3(t *testing.T) *S3Storage {
+	t.Helper()
+	server := httptest.NewServer(&fakeS3{objects: map[string]fakeObject{}})
+	t.Cleanup(server.Close)
+	store, err := NewS3Storage(t.Context(), &S3StorageConfig{
+		AccessKey:   "test",
+		SecretKey:   "test",
+		EndpointURL: server.URL,
+		Region:      "us-east-1",
+		Bucket:      "files",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func TestS3Storage(t *testing.T) {
+	testStorage(t, newTestS3(t))
+}
+
+func TestS3StorageURLs(t *testing.T) {
+	store := newTestS3(t)
+	uploadURL, err := store.UploadURL(t.Context(), "a b.txt", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downloadURL, err := store.DownloadURL(t.Context(), "a b.txt", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{uploadURL, downloadURL} {
+		parsed, err := url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Path != "/files/a b.txt" || parsed.Query().Get("X-Amz-Expires") != "60" || parsed.Query().Get("X-Amz-Signature") == "" {
+			t.Errorf("expected a signed address for a minute, got %s", address)
+		}
+	}
+
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPut, uploadURL, strings.NewReader("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Errorf("the upload gave status %d", response.StatusCode)
+	}
+	object, err := store.Get(t.Context(), "a b.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer object.Body.Close()
+	if content, err := io.ReadAll(object.Body); err != nil || string(content) != "hello" {
+		t.Errorf("expected the upload back, got %q and %v", content, err)
+	}
+}

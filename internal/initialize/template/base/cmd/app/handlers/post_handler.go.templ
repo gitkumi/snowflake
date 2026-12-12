@@ -1,0 +1,60 @@
+package handlers
+
+import (
+	"log/slog"
+	"net/http"
+
+	"{{ .Module }}/cmd/app/repo"
+
+	"github.com/gin-gonic/gin"
+)
+
+// HandleListPosts lists every post, newest first.
+func HandleListPosts(queries *repo.Queries) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		posts, err := queries.ListPosts(c.Request.Context())
+		if err != nil {
+			slog.ErrorContext(c.Request.Context(), "failed to list posts", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list posts"})
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{"data": posts})
+	}
+}
+
+// HandleCreatePost saves a post and returns it.
+func HandleCreatePost(queries *repo.Queries) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var input struct {
+			Title string  `json:"title" binding:"required,max=200"`
+			Body  *string `json:"body" binding:"omitempty,max=10000"`
+		}
+		if err := c.ShouldBindJSON(&input); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+
+		{{ if eq .Database.SQLCEngine "mysql" }}id{{ else }}post{{ end }}, err := queries.CreatePost(c.Request.Context(), repo.CreatePostParams{
+			Title: input.Title,
+			Body:  input.Body,
+		})
+		if err != nil {
+			slog.ErrorContext(c.Request.Context(), "failed to create post", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create post"})
+			return
+		}
+{{- if eq .Database.SQLCEngine "mysql" }}
+
+		// The insert returns only the ID, so read the rest, such as created_at.
+		post, err := queries.GetPost(c.Request.Context(), id)
+		if err != nil {
+			slog.ErrorContext(c.Request.Context(), "failed to read the new post", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read the new post"})
+			return
+		}
+{{- end }}
+
+		c.JSON(http.StatusCreated, gin.H{"data": post})
+	}
+}

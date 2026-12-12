@@ -1,14 +1,15 @@
 package db
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"{{ .Name }}/internal/pagination"
+	"{{ .Module }}/internal/html"
+	"{{ .Module }}/internal/pagination"
 
-	"github.com/a-h/templ"
 	"github.com/gin-gonic/gin"
 )
 
@@ -35,7 +36,7 @@ func (d *DevDB) handleTableList(c *gin.Context) {
 		return
 	}
 
-	devRender(c, devDBTablesPage(tables, nil))
+	html.Render(c, http.StatusOK, devDBTablesPage(tables, nil))
 }
 
 func (d *DevDB) handleQueryExec(c *gin.Context) {
@@ -49,12 +50,12 @@ func (d *DevDB) handleQueryExec(c *gin.Context) {
 	}
 
 	if query == "" {
-		devRender(c, devDBTablesPage(tables, nil))
+		html.Render(c, http.StatusOK, devDBTablesPage(tables, nil))
 		return
 	}
 
 	result := devExecQuery(d.db, query)
-	devRender(c, devDBTablesPage(tables, &devDBQueryData{Result: &result}))
+	html.Render(c, http.StatusOK, devDBTablesPage(tables, &devDBQueryData{Result: &result}))
 }
 
 func (d *DevDB) handleRowList(c *gin.Context) {
@@ -80,7 +81,7 @@ func (d *DevDB) handleRowList(c *gin.Context) {
 
 	hasPK := len(devPKColumns(columns)) > 0
 
-	devRender(c, devDBRowsPage(devDBRowsData{
+	html.Render(c, http.StatusOK, devDBRowsPage(devDBRowsData{
 		Table:       table,
 		Columns:     page.Columns,
 		ColInfo:     columns,
@@ -102,7 +103,7 @@ func (d *DevDB) handleRowNew(c *gin.Context) {
 		return
 	}
 
-	devRender(c, devDBRowFormPage(devDBRowFormData{
+	html.Render(c, http.StatusOK, devDBRowFormPage(devDBRowFormData{
 		Table:   table,
 		Columns: columns,
 		IsNew:   true,
@@ -121,21 +122,16 @@ func (d *DevDB) handleRowShow(c *gin.Context) {
 		pkValues[col] = c.Query(col)
 	}
 
-	colNames, values, err := devSelectRow(d.db, table, pkValues)
+	row, err := devSelectRow(d.db, table, pkValues)
 	if err != nil {
 		c.String(http.StatusNotFound, "row not found")
 		return
 	}
 
-	valueMap := make(map[string]string, len(colNames))
-	for i, col := range colNames {
-		valueMap[col] = values[i]
-	}
-
-	devRender(c, devDBRowFormPage(devDBRowFormData{
+	html.Render(c, http.StatusOK, devDBRowFormPage(devDBRowFormData{
 		Table:    table,
 		Columns:  columns,
-		Values:   valueMap,
+		Values:   row,
 		PKValues: pkValues,
 		IsNew:    false,
 	}))
@@ -173,14 +169,17 @@ func (d *DevDB) handleRowUpdate(c *gin.Context) {
 		pkValues[col] = c.PostForm("_pk_" + col)
 	}
 
-	values := make(map[string]string)
-	for _, col := range columns {
-		if !col.IsPrimaryKey {
-			values[col.Name] = c.PostForm(col.Name)
-		}
+	current, err := devSelectRow(d.db, table, pkValues)
+	if err != nil {
+		c.String(http.StatusNotFound, "row not found")
+		return
+	}
+	if err := c.Request.ParseForm(); err != nil {
+		c.String(http.StatusBadRequest, "failed to read form")
+		return
 	}
 
-	if err := devUpdateRow(d.db, table, columns, pkValues, values); err != nil {
+	if err := devUpdateRow(d.db, table, pkValues, devChangedColumns(columns, current, c.Request.PostForm)); err != nil {
 		d.logger.Error("failed to update row", "error", err)
 		c.String(http.StatusInternalServerError, "failed to update row: %v", err)
 		return
@@ -214,10 +213,36 @@ func (d *DevDB) handleRowDelete(c *gin.Context) {
 	c.Redirect(http.StatusSeeOther, fmt.Sprintf("/dev/db/tables/%s", url.PathEscape(table)))
 }
 
-func devRender(c *gin.Context, component templ.Component) {
-	c.Status(http.StatusOK)
-	c.Header("Content-Type", "text/html; charset=utf-8")
-	if err := component.Render(c.Request.Context(), c.Writer); err != nil {
-		c.String(http.StatusInternalServerError, "failed to render page")
+// devNullPrefix names the checkbox that sets a column to NULL.
+const devNullPrefix = "_null_"
+
+// devChangedColumns returns the columns that the form changes. The rest must stay
+// as they are: text in a form cannot carry every value back as it was, such as a
+// date, a line break or bytes.
+func devChangedColumns(columns []columnInfo, current map[string]sql.NullString, form url.Values) map[string]sql.NullString {
+	changes := make(map[string]sql.NullString)
+	for _, col := range columns {
+		if col.IsPrimaryKey || !form.Has(col.Name) {
+			continue
+		}
+
+		old := current[col.Name]
+		if form.Has(devNullPrefix + col.Name) {
+			if old.Valid {
+				changes[col.Name] = sql.NullString{}
+			}
+			continue
+		}
+
+		// Browsers send every line break as CRLF.
+		value := devNormalizeNewlines(form.Get(col.Name))
+		if !old.Valid || value != devNormalizeNewlines(old.String) {
+			changes[col.Name] = sql.NullString{String: value, Valid: true}
+		}
 	}
+	return changes
+}
+
+func devNormalizeNewlines(s string) string {
+	return strings.ReplaceAll(s, "\r\n", "\n")
 }

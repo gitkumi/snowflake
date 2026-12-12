@@ -3,11 +3,9 @@ package storage
 import (
 	"bytes"
 	"io"
-	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,9 +13,7 @@ import (
 )
 
 func TestHandleUploadStoresObjectAndRedirects(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	store := NewDevStorage(filepath.Join(t.TempDir(), "storage.json"), slog.Default())
+	store := newTestStorage(t)
 	router := gin.New()
 	store.Routes(router.Group("/dev/storage"))
 
@@ -36,20 +32,13 @@ func TestHandleUploadStoresObjectAndRedirects(t *testing.T) {
 		t.Fatalf("expected redirect to stored object, got %q", got)
 	}
 
-	object, ok := store.GetObject("uploads/hello.txt")
-	if !ok {
-		t.Fatal("expected object to be stored")
-	}
-
-	if got := string(object.Data); got != "hello from dev storage" {
+	if got, _ := mustGet(t, store, "uploads/hello.txt"); got != "hello from dev storage" {
 		t.Fatalf("expected stored body, got %q", got)
 	}
 }
 
 func TestHandleShow(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	store := NewDevStorage(filepath.Join(t.TempDir(), "storage.json"), slog.Default())
+	store := newTestStorage(t)
 	router := gin.New()
 	store.Routes(router.Group("/dev/storage"))
 
@@ -76,26 +65,44 @@ func TestHandleShow(t *testing.T) {
 	}
 }
 
-func TestRoutesDoNotExposeRaw(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	store := NewDevStorage(filepath.Join(t.TempDir(), "storage.json"), slog.Default())
+func TestHandleShowPreviewsImages(t *testing.T) {
+	store := newTestStorage(t)
+	mustUpload(t, store, "photos/cat.png", "not really a picture")
 	router := gin.New()
 	store.Routes(router.Group("/dev/storage"))
 
-	rawReq := httptest.NewRequest(http.MethodGet, "/dev/storage/raw?key=docs%2Freadme.txt", nil)
-	rawRec := httptest.NewRecorder()
-	router.ServeHTTP(rawRec, rawReq)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dev/storage/object?key=photos%2Fcat.png", nil))
 
-	if rawRec.Code != http.StatusNotFound {
-		t.Fatalf("expected raw status %d, got %d", http.StatusNotFound, rawRec.Code)
+	if want := `<img src="/dev/storage/file?key=photos%2Fcat.png"`; !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("expected the page to contain %s, got %q", want, rec.Body.String())
+	}
+}
+
+func TestFormatPreview(t *testing.T) {
+	tests := map[string]struct {
+		data string
+		size int64
+		want string
+	}{
+		"empty":                {"", 0, "(empty)"},
+		"text":                 {"hello", 5, "hello"},
+		"cut in mid-character": {"caf\xc3", 5, "caf\n\n[1 more bytes]"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if got := formatPreview([]byte(tt.data), tt.size); got != tt.want {
+				t.Errorf("expected %q, got %q", tt.want, got)
+			}
+		})
+	}
+	if got := formatPreview([]byte{0xff, 0xfe}, 2); !strings.Contains(got, "ff fe") {
+		t.Errorf("expected a hex dump, got %q", got)
 	}
 }
 
 func TestHandleClearRemovesObjects(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	store := NewDevStorage(filepath.Join(t.TempDir(), "storage.json"), slog.Default())
+	store := newTestStorage(t)
 	router := gin.New()
 	store.Routes(router.Group("/dev/storage"))
 
@@ -113,8 +120,12 @@ func TestHandleClearRemovesObjects(t *testing.T) {
 		t.Fatalf("expected clear status %d, got %d", http.StatusSeeOther, clearRec.Code)
 	}
 
-	if got := len(store.ListObjects("")); got != 0 {
-		t.Fatalf("expected storage to be empty, got %d objects", got)
+	objects, err := store.ListObjects("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 0 {
+		t.Fatalf("expected storage to be empty, got %d objects", len(objects))
 	}
 }
 

@@ -1,0 +1,76 @@
+package env
+
+import (
+	"log/slog"
+	"strings"
+	"testing"
+)
+
+func TestLoadDefaults(t *testing.T) {
+	tests := map[string]struct {
+		host  string
+		level slog.Level
+	}{
+		"development": {"localhost", slog.LevelDebug},
+		"staging":     {"", slog.LevelInfo},
+		"production":  {"", slog.LevelInfo},
+	}
+	for environment, want := range tests {
+		t.Run(environment, func(t *testing.T) {
+			t.Setenv("ENVIRONMENT", environment)
+			t.Setenv("LISTEN_HOST", "")
+			t.Setenv("LOG_LEVEL", "")
+
+			vars, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if vars.ListenHost != want.host {
+				t.Errorf("expected listen host %q, got %q", want.host, vars.ListenHost)
+			}
+			if vars.LogLevel != want.level {
+				t.Errorf("expected log level %s, got %s", want.level, vars.LogLevel)
+			}
+		})
+	}
+}
+
+func TestLoadNamesEveryBadVariable(t *testing.T) {
+	t.Setenv("PORT", "80a")
+	t.Setenv("LOG_LEVEL", "loud")
+	{{- if .HasDatabase }}
+	t.Setenv("DATABASE_MAX_CONNS", "0")
+	{{- end }}
+	{{- if .HasJobs }}
+	t.Setenv("APP_ROLE", "boss")
+	{{- end }}
+
+	_, err := Load()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, key := range []string{"PORT", "LOG_LEVEL"{{ if .HasDatabase }}, "DATABASE_MAX_CONNS"{{ end }}{{ if .HasJobs }}, "APP_ROLE"{{ end }}} {
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("expected the error to name %s, got %v", key, err)
+		}
+	}
+}
+{{- if .SMTP }}
+
+func TestValidate(t *testing.T) {
+	vars := &Vars{
+		Environment: "development",
+		{{- if .HasDatabase }}
+		DatabaseConnString: "set",
+		{{- end }}
+	}
+	if err := vars.Validate(); err != nil {
+		t.Fatalf("development should need no mail server, got %v", err)
+	}
+
+	vars.Environment = "staging"
+	if err := vars.Validate(); err == nil || !strings.Contains(err.Error(), "SMTP_HOST") {
+		t.Fatalf("expected an error naming SMTP_HOST, got %v", err)
+	}
+}
+{{- end }}

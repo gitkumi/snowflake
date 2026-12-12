@@ -1,0 +1,96 @@
+# The Makefile sets the first three. Put your own values for the rest in
+# infra/terraform.tfvars, which git ignores.
+
+variable "environment" {
+  description = "The environment to manage, such as staging or production."
+  type        = string
+  default     = "production"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,8}[a-z0-9]$", var.environment))
+    error_message = "Use 2 to 10 lower-case letters, digits and hyphens. Google Cloud limits the length of names."
+  }
+  validation {
+    condition     = !contains(["development", "test"], var.environment)
+    error_message = "The app uses stand-ins for outside services and serves the /dev pages in development and test."
+  }
+}
+
+variable "project" {
+  description = "The ID of the Google Cloud project."
+  type        = string
+}
+
+variable "region" {
+  description = "The Google Cloud region."
+  type        = string
+}
+
+{{ if .HasLitestream -}}
+variable "memory" {
+  description = "The app's memory. Cloud Run keeps files in memory, so it must hold the database about three times, beside the app."
+  type        = string
+  default     = "512Mi"
+}
+{{- else -}}
+variable "max_instances" {
+  description = "The most copies of the web server to run.{{ if .HasDatabaseService }} Each one opens up to database_max_conns connections.{{ end }}"
+  type        = number
+  default     = 1
+}
+{{- end }}
+{{- if .HasDatabaseService }}
+
+variable "database_tier" {
+  description = "The size of the database server. The default is the smallest."
+  type        = string
+  default     = "db-f1-micro"
+}
+
+variable "database_max_conns" {
+  description = "The most database connections that each process opens. The smallest Postgres server takes 25 in all."
+  type        = number
+  default     = 5
+}
+
+variable "deletion_protection" {
+  description = "Refuse to delete the database. Apply false before you run `make infra.destroy`."
+  type        = bool
+  default     = true
+}
+{{- end }}
+
+variable "app_secrets" {
+  description = "The names of the secrets the app reads, such as stripe-key. This makes them empty; add the values yourself."
+  type        = set(string)
+  default     = []
+}
+{{- if .SMTP }}
+
+variable "smtp_host" {
+  description = "The mail server."
+  type        = string
+}
+
+variable "smtp_port" {
+  description = "The mail server's port. Google Cloud blocks port 25."
+  type        = number
+  default     = 587
+}
+
+variable "smtp_from" {
+  description = "The address that email comes from."
+  type        = string
+}
+
+variable "smtp_username" {
+  description = "The mail server's user name."
+  type        = string
+}
+
+variable "smtp_password" {
+  description = "The mail server's password."
+  type        = string
+  sensitive   = true
+}
+{{- end }}

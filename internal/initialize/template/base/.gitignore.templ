@@ -2,10 +2,19 @@ tmp/
 bin/
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 *_templ.go
 build-errors.log
 
 .env
-.env.test
 
 coverage.*
+{{- if .HasCloud }}
+
+# Keep infra/.terraform.lock.hcl in git: it pins the providers.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+{{- end }}

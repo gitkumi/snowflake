@@ -1,25 +1,60 @@
 package db
 
 import (
+	"database/sql"
 	"fmt"
 	"net/url"
+	"strings"
+	"unicode/utf8"
 
-	ui "{{ .Name }}/internal/html/ui"
+	ui "{{ .Module }}/internal/html/ui"
 )
 
 type devDBRowFormData struct {
 	Table    string
 	Columns  []columnInfo
-	Values   map[string]string
+	Values   map[string]sql.NullString
 	PKValues map[string]string
 	IsNew    bool
 }
 
-func devDBColValue(values map[string]string, name string) string {
-	if values == nil {
-		return ""
+// devDBEditField is the field for one column. The box that stands for NULL tells
+// it apart from empty text, and typing a value clears it.
+templ devDBEditField(col columnInfo, value sql.NullString) {
+	<div class="field">
+		if !utf8.ValidString(value.String) {
+			// A form can only send text. With no field, the column stays as it is.
+			<div>{ fmt.Sprintf("%s (%s)", col.Name, col.DataType) }</div>
+			<div class="null" style="margin-top: 4px;">{ fmt.Sprintf("%d bytes that are not text", len(value.String)) }</div>
+		} else {
+			<div>
+				<label for={ col.Name }>{ fmt.Sprintf("%s (%s)", col.Name, col.DataType) }</label>
+				if col.IsNullable {
+					<label style="margin-left: 12px;">
+						<input type="checkbox" name={ devNullPrefix + col.Name } checked?={ !value.Valid }/> NULL
+					</label>
+				}
+			</div>
+			<div style="margin-top: 4px;">
+				<textarea
+					id={ col.Name }
+					name={ col.Name }
+					rows={ fmt.Sprintf("%d", min(strings.Count(value.String, "\n")+1, 12)) }
+					style="width: 100%; font: inherit; padding: 8px; border: 1px solid #000;"
+					oninput="const box = this.closest('.field').querySelector('input[type=checkbox]'); if (box) box.checked = false"
+				>{ devTextareaValue(value.String) }</textarea>
+			</div>
+		}
+	</div>
+}
+
+// devTextareaValue keeps a line break at the start, which browsers drop from the
+// start of a textarea.
+func devTextareaValue(s string) string {
+	if strings.HasPrefix(s, "\n") || strings.HasPrefix(s, "\r\n") {
+		return "\n" + s
 	}
-	return values[name]
+	return s
 }
 
 func devDBIsAutoColumn(col columnInfo) bool {
@@ -68,7 +103,7 @@ templ devDBRowFormPage(data devDBRowFormData) {
 					</div>
 				}
 				<div style="margin-top: 12px;">
-					@ui.LinkButton("submit", "Create", ui.LinkButtonStyle(false), templ.Attributes{})
+					@ui.LinkButton("submit", "Create", templ.Attributes{})
 				</div>
 			</form>
 		} else {
@@ -83,20 +118,15 @@ templ devDBRowFormPage(data devDBRowFormData) {
 								fmt.Sprintf("%s (%s, pk)", col.Name, col.DataType),
 								"text", col.Name, col.Name,
 								"", false,
-								templ.Attributes{"value": devDBColValue(data.Values, col.Name), "readonly": "readonly", "style": "width: 100%; font: inherit; padding: 8px; border: 1px solid #000; background: #f5f5f5;"},
+								templ.Attributes{"value": data.Values[col.Name].String, "readonly": "readonly", "style": "width: 100%; font: inherit; padding: 8px; border: 1px solid #000; background: #f5f5f5;"},
 							)
 						} else {
-							@ui.LabeledInput(
-								fmt.Sprintf("%s (%s)", col.Name, col.DataType),
-								"text", col.Name, col.Name,
-								"", false,
-								templ.Attributes{"value": devDBColValue(data.Values, col.Name)},
-							)
+							@devDBEditField(col, data.Values[col.Name])
 						}
 					</div>
 				}
 				<div style="margin-top: 12px;">
-					@ui.LinkButton("submit", "Update", ui.LinkButtonStyle(false), templ.Attributes{})
+					@ui.LinkButton("submit", "Update", templ.Attributes{})
 				</div>
 			</form>
 			<hr/>
@@ -104,7 +134,7 @@ templ devDBRowFormPage(data devDBRowFormData) {
 				for col, val := range data.PKValues {
 					<input type="hidden" name={ "_pk_" + col } value={ val }/>
 				}
-				@ui.LinkButton("submit", "Delete", ui.LinkButtonStyle(false), templ.Attributes{"style": "color: red; " + ui.LinkButtonBaseStyle})
+				@ui.LinkButton("submit", "Delete", templ.Attributes{"style": "color: red;"})
 			</form>
 		}
 	}

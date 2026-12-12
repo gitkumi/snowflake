@@ -1,0 +1,84 @@
+resource "google_sql_database_instance" "main" {
+  name = local.name
+  # Keep this the same as the version in devenv.yaml.
+  database_version    = "{{ if eq .Database.String "postgres" }}POSTGRES_18{{ else }}MYSQL_9_7{{ end }}"
+  region              = var.region
+  deletion_protection = var.deletion_protection
+
+  settings {
+    # The other edition has no small servers.
+    edition           = "ENTERPRISE"
+    tier              = var.database_tier
+    availability_type = "ZONAL"
+    disk_size         = 10
+
+    backup_configuration {
+      enabled = true
+    }
+
+    # The server has a public address but lets no network in. Cloud Run reaches
+    # it through Google's proxy, which checks the app's service account.
+    ip_configuration {
+      ipv4_enabled = true
+      ssl_mode     = "ENCRYPTED_ONLY"
+    }
+  }
+}
+
+resource "google_sql_database" "app" {
+  name     = "app"
+  instance = google_sql_database_instance.main.name
+  # It goes when the server goes. On its own, it cannot while it is in use.
+  deletion_policy = "ABANDON"
+}
+
+resource "random_password" "database" {
+  length = 32
+  # Other characters would need quotes in the connection string.
+  special = false
+}
+
+resource "google_sql_user" "app" {
+  name            = "app"
+  instance        = google_sql_database_instance.main.name
+  password        = random_password.database.result
+  deletion_policy = "ABANDON"
+}
+
+resource "google_secret_manager_secret" "database" {
+  secret_id = "${local.name}-database"
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_version" "database" {
+  secret = google_secret_manager_secret.database.id
+  {{- if eq .Database.String "postgres" }}
+  secret_data = join(" ", [
+    "user=${google_sql_user.app.name}",
+    "password=${random_password.database.result}",
+    "dbname=${google_sql_database.app.name}",
+    "host=/cloudsql/${google_sql_database_instance.main.connection_name}",
+  ])
+  {{- else }}
+  secret_data = format("%s:%s@unix(/cloudsql/%s)/%s?parseTime=true",
+    google_sql_user.app.name,
+    random_password.database.result,
+    google_sql_database_instance.main.connection_name,
+    google_sql_database.app.name,
+  )
+  {{- end }}
+}
+
+resource "google_secret_manager_secret_iam_member" "database" {
+  secret_id = google_secret_manager_secret.database.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = google_service_account.app.member
+}
+
+resource "google_project_iam_member" "database" {
+  project = var.project
+  role    = "roles/cloudsql.client"
+  member  = google_service_account.app.member
+}

@@ -1,0 +1,295 @@
+package lock
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strconv"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// memory is a bucket with one file.
+type memory struct {
+	mu      sync.Mutex
+	data    []byte
+	version int
+	down    bool
+	// hangs makes the bucket not answer at all.
+	hangs bool
+	// lostReply makes the next write arrive but report a conflict, as when a
+	// client sends it twice.
+	lostReply bool
+}
+
+// wait blocks as long as the caller does if the bucket does not answer.
+func (m *memory) wait(ctx context.Context) error {
+	m.mu.Lock()
+	hangs := m.hangs
+	m.mu.Unlock()
+	if hangs {
+		<-ctx.Done()
+	}
+	return ctx.Err()
+}
+
+func (m *memory) read(ctx context.Context) ([]byte, string, error) {
+	if err := m.wait(ctx); err != nil {
+		return nil, "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.down {
+		return nil, "", errors.New("no connection")
+	}
+	if m.version == 0 {
+		return nil, "", nil
+	}
+	return m.data, strconv.Itoa(m.version), nil
+}
+
+func (m *memory) write(ctx context.Context, data []byte, version string) error {
+	if err := m.wait(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.down {
+		return errors.New("no connection")
+	}
+	if version == "" {
+		version = "0"
+	}
+	if version != strconv.Itoa(m.version) {
+		return errChanged
+	}
+	m.data = data
+	m.version++
+	if m.lostReply {
+		m.lostReply = false
+		return errChanged
+	}
+	return nil
+}
+
+func (m *memory) setDown(down bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.down = down
+}
+
+func (m *memory) hang() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hangs = true
+}
+
+func newLock(bucket bucket, owner, revision string) *Lock {
+	return New(bucket, owner, revision, slog.New(slog.DiscardHandler))
+}
+
+func acquire(t *testing.T, lock *Lock) time.Duration {
+	t.Helper()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	if err := lock.Acquire(ctx); err != nil {
+		t.Fatalf("%s: %v", lock.owner, err)
+	}
+	return time.Since(start)
+}
+
+func TestOneCopyAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bucket := &memory{}
+		var mu sync.Mutex
+		var running, turns int
+
+		var wg sync.WaitGroup
+		for i := range 5 {
+			wg.Go(func() {
+				lock := newLock(bucket, strconv.Itoa(i), "")
+				acquire(t, lock)
+				mu.Lock()
+				running++
+				turns++
+				if running != 1 {
+					t.Errorf("%d copies have the lock", running)
+				}
+				mu.Unlock()
+
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+				defer cancel()
+				if err := lock.Hold(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("Hold gave %v", err)
+				}
+
+				mu.Lock()
+				running--
+				mu.Unlock()
+				if err := lock.Release(t.Context()); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if turns != 5 {
+			t.Errorf("%d copies had a turn, want 5", turns)
+		}
+	})
+}
+
+func TestNewVersionTakesOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bucket := &memory{}
+		old := newLock(bucket, "a", "v1")
+		acquire(t, old)
+
+		held := make(chan error, 1)
+		go func() {
+			held <- old.Hold(t.Context())
+			if err := old.Release(t.Context()); err != nil {
+				t.Error(err)
+			}
+		}()
+
+		// The cloud starts the old version again while the new one waits.
+		newer, again := newLock(bucket, "b", "v2"), newLock(bucket, "c", "v1")
+		if wait := acquire(t, newer); wait > 10*time.Second {
+			t.Errorf("the new version waited %s", wait)
+		}
+		if err := <-held; !errors.Is(err, ErrAsked) {
+			t.Errorf("the old version stopped with %v, want ErrAsked", err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- again.Acquire(ctx) }()
+		if err := newer.Hold(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the old version made the new one stop: %v", err)
+		}
+		if err := <-done; err == nil {
+			t.Error("the old version took the lock while the new one had it")
+		}
+
+		// The old version may come back once the new one has stopped.
+		if err := newer.Release(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		acquire(t, again)
+	})
+}
+
+func TestNewVersionThatVanishes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bucket := &memory{}
+		old := newLock(bucket, "a", "v1")
+		acquire(t, old)
+
+		// v2 asks for the lock and then stops.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := newLock(bucket, "b", "v2").Acquire(ctx); err == nil {
+			t.Fatal("v2 should still wait")
+		}
+		if err := old.Hold(t.Context()); !errors.Is(err, ErrAsked) {
+			t.Fatalf("Hold gave %v, want ErrAsked", err)
+		}
+		if err := old.Release(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		if wait := acquire(t, newLock(bucket, "c", "v1")); wait < ttl {
+			t.Errorf("v1 took the lock after %s, which is too soon for v2", wait)
+		}
+	})
+}
+
+func TestCrash(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bucket := &memory{}
+		acquire(t, newLock(bucket, "a", ""))
+		wait := acquire(t, newLock(bucket, "b", ""))
+		if wait < ttl || wait > ttl+2*checkEvery {
+			t.Errorf("took a dead copy's lock after %s, want about %s", wait, ttl)
+		}
+	})
+}
+
+func TestBucketDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bucket := &memory{}
+		lock := newLock(bucket, "a", "")
+		acquire(t, lock)
+
+		// A short break does no harm.
+		go func() {
+			time.Sleep(65 * time.Second)
+			bucket.setDown(true)
+			time.Sleep(10 * time.Second)
+			bucket.setDown(false)
+			time.Sleep(5 * time.Minute)
+			bucket.setDown(true)
+		}()
+		start := time.Now()
+		if err := lock.Hold(t.Context()); !errors.Is(err, ErrExpiring) {
+			t.Fatalf("Hold gave %v, want ErrExpiring", err)
+		}
+		if time.Since(start) < 6*time.Minute {
+			t.Errorf("gave up after %s", time.Since(start))
+		}
+		// Others wait at least ttl from the last renewal.
+		if left := ttl - time.Since(lock.renewed); left < 15*time.Second {
+			t.Errorf("only %s left to stop the app", left)
+		}
+	})
+}
+
+// The owner must stop before others may take the lock, even if the bucket stops
+// answering just as a check starts.
+func TestBucketHangs(t *testing.T) {
+	for after := 30 * time.Second; after < 60*time.Second; after += time.Second {
+		synctest.Test(t, func(t *testing.T) {
+			bucket := &memory{}
+			lock := newLock(bucket, "a", "")
+			acquire(t, lock)
+			time.AfterFunc(after, bucket.hang)
+			if err := lock.Hold(t.Context()); !errors.Is(err, ErrExpiring) {
+				t.Fatalf("Hold gave %v, want ErrExpiring", err)
+			}
+			if held := time.Since(lock.renewed); held != giveUpAfter {
+				t.Errorf("bucket hung after %s: held the lock for %s, want %s", after, held, giveUpAfter)
+			}
+		})
+	}
+}
+
+func TestTaken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bucket := &memory{}
+		lock := newLock(bucket, "a", "")
+		acquire(t, lock)
+		acquire(t, newLock(bucket, "b", ""))
+		if err := lock.Hold(t.Context()); !errors.Is(err, ErrTaken) {
+			t.Errorf("Hold gave %v, want ErrTaken", err)
+		}
+		// This must not free the other's lock.
+		if err := lock.Release(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if wait := acquire(t, newLock(bucket, "c", "")); wait < ttl {
+			t.Errorf("took a lock in use after %s", wait)
+		}
+	})
+}
+
+func TestWriteSentTwice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		if wait := acquire(t, newLock(&memory{lostReply: true}, "a", "")); wait != 0 {
+			t.Errorf("did not know its own write: waited %s", wait)
+		}
+	})
+}

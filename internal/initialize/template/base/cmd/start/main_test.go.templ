@@ -1,0 +1,66 @@
+package main
+
+import (
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"{{ .Module }}/internal/lock"
+)
+
+func TestRunProgram(t *testing.T) {
+	// The program starts another, as Litestream starts the app, and makes a file
+	// when it is ready. On SIGTERM, it makes another file and ends.
+	const script = `trap 'touch stopped; kill $!; exit 0' TERM; sleep 60 & touch ready; wait`
+
+	tests := map[string]struct {
+		script  string
+		lost    error
+		stopped bool
+		clean   bool
+		want    error
+	}{
+		"ends by itself":    {script: "exit 0"},
+		"asked to stop":     {script: script, lost: lock.ErrAsked, stopped: true, clean: true},
+		"bucket is away":    {script: script, lost: lock.ErrExpiring, stopped: true, clean: true, want: lock.ErrExpiring},
+		"lost the database": {script: script, lost: lock.ErrTaken, stopped: true, want: lock.ErrTaken},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			lost := make(chan error, 1)
+			if tt.lost != nil {
+				go func() {
+					for range 500 {
+						if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					lost <- tt.lost
+				}()
+			}
+
+			start := time.Now()
+			stopped, err := runProgram(lost, slog.New(slog.DiscardHandler), []string{"sh", "-c", tt.script})
+			if stopped != tt.stopped || !errors.Is(err, tt.want) {
+				t.Errorf("got %t and %v, want %t and %v", stopped, err, tt.stopped, tt.want)
+			}
+			if time.Since(start) > stopTimeout {
+				t.Errorf("took %s", time.Since(start))
+			}
+			_, statErr := os.Stat(filepath.Join(dir, "stopped"))
+			if clean := statErr == nil; clean != tt.clean {
+				t.Errorf("stopped cleanly: %t, want %t", clean, tt.clean)
+			}
+		})
+	}
+
+	if _, err := runProgram(nil, slog.New(slog.DiscardHandler), []string{"sh", "-c", "exit 3"}); err == nil {
+		t.Error("expected an error from a program that fails")
+	}
+}

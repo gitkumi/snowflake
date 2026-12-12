@@ -9,11 +9,11 @@ import (
 	"log"
 	"os"
 
-	"{{.Name}}/cmd/app/env"
-	appsql "{{.Name}}/cmd/app/sql"
-	"{{.Name}}/internal/db"
+	"{{ .Module }}/cmd/app/env"
+	appsql "{{ .Module }}/cmd/app/sql"
+	"{{ .Module }}/internal/db"
 {{- if .HasJobs }}
-	"{{.Name}}/internal/jobs"
+	"{{ .Module }}/internal/jobs"
 {{- end }}
 
 	"github.com/joho/godotenv"
@@ -39,11 +39,20 @@ func run(command string) error {
 		return fmt.Errorf("load .env: %w", err)
 	}
 
-	vars := env.Load()
+	vars, err := env.Load()
+	if err != nil {
+		return fmt.Errorf("read settings: %w", err)
+	}
 	ctx := context.Background()
+
+	// The migrator needs the database alone, so it does not call vars.Validate.
+	if vars.DatabaseConnString == "" {
+		return errors.New("DATABASE_CONN_STRING is not set")
+	}
 
 	database, err := db.NewDB(ctx, &db.Config{
 		DatabaseConnString: vars.DatabaseConnString,
+		MaxConns:           vars.DatabaseMaxConns,
 	})
 	if err != nil {
 		return fmt.Errorf("create DB: %w", err)

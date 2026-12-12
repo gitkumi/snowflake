@@ -1,0 +1,252 @@
+package jobs
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"time"
+
+	"{{ .Module }}/internal/html"
+
+	"github.com/earendil-works/absurd/sdks/go/absurd"
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+)
+
+// maxDevJobs is the most jobs the list shows.
+const maxDevJobs = 100
+
+var devJobStates = []string{"pending", "running", "sleeping", "completed", "failed", "cancelled"}
+
+// DevJobs is a page that shows the jobs in the client's queue. It is for
+// development only.
+type DevJobs struct {
+	client *absurd.Client
+	db     *sql.DB
+	logger *slog.Logger
+}
+
+func NewDevJobs(client *absurd.Client, db *sql.DB, logger *slog.Logger) *DevJobs {
+	return &DevJobs{client: client, db: db, logger: logger}
+}
+
+// Routes mounts the dev jobs UI onto the given router group.
+func (d *DevJobs) Routes(rg *gin.RouterGroup) {
+	rg.GET("", d.handleList)
+	rg.GET("/:id", d.handleShow)
+	rg.POST("/:id/retry", d.handleRetry)
+	rg.POST("/:id/cancel", d.handleCancel)
+}
+
+type devJob struct {
+	ID        string
+	Name      string
+	State     string
+	Attempts  int
+	Params    string
+	Result    sql.NullString
+	CreatedAt time.Time
+}
+
+type devJobRun struct {
+	Attempt   int
+	State     string
+	StartedAt sql.NullTime
+	EndedAt   sql.NullTime
+	Failure   sql.NullString
+}
+
+type devJobStep struct {
+	Name    string
+	Result  sql.NullString
+	SavedAt time.Time
+}
+
+// table returns the quoted name of one of the queue's tables. Absurd gives each
+// queue its own: t_ for tasks, r_ for runs and c_ for saved steps.
+func (d *DevJobs) table(prefix string) string {
+	return pgx.Identifier{"absurd", prefix + d.client.QueueName()}.Sanitize()
+}
+
+func (d *DevJobs) handleList(c *gin.Context) {
+	state := c.Query("state")
+	if state != "" && !slices.Contains(devJobStates, state) {
+		c.String(http.StatusBadRequest, "unknown state")
+		return
+	}
+
+	counts, err := d.countByState(c.Request.Context())
+	if err != nil {
+		d.fail(c, "failed to count jobs", err)
+		return
+	}
+	jobs, err := d.list(c.Request.Context(), state)
+	if err != nil {
+		d.fail(c, "failed to list jobs", err)
+		return
+	}
+
+	html.Render(c, http.StatusOK, devJobsList(d.client.QueueName(), state, counts, jobs))
+}
+
+func (d *DevJobs) handleShow(c *gin.Context) {
+	ctx := c.Request.Context()
+	id := c.Param("id")
+
+	job, err := d.get(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.String(http.StatusNotFound, "job not found")
+		return
+	}
+	if err != nil {
+		d.fail(c, "failed to read job", err)
+		return
+	}
+	runs, err := d.runs(ctx, id)
+	if err != nil {
+		d.fail(c, "failed to read the job's runs", err)
+		return
+	}
+	steps, err := d.steps(ctx, id)
+	if err != nil {
+		d.fail(c, "failed to read the job's steps", err)
+		return
+	}
+
+	html.Render(c, http.StatusOK, devJobsShow(job, runs, steps))
+}
+
+func (d *DevJobs) handleRetry(c *gin.Context) {
+	if _, err := d.client.RetryTask(c.Request.Context(), d.client.QueueName(), c.Param("id")); err != nil {
+		d.fail(c, "failed to retry job", err)
+		return
+	}
+	c.Redirect(http.StatusSeeOther, "/dev/jobs/"+url.PathEscape(c.Param("id")))
+}
+
+func (d *DevJobs) handleCancel(c *gin.Context) {
+	if err := d.client.CancelTask(c.Request.Context(), d.client.QueueName(), c.Param("id")); err != nil {
+		d.fail(c, "failed to cancel job", err)
+		return
+	}
+	c.Redirect(http.StatusSeeOther, "/dev/jobs/"+url.PathEscape(c.Param("id")))
+}
+
+func (d *DevJobs) fail(c *gin.Context, message string, err error) {
+	d.logger.Error(message, "error", err)
+	c.String(http.StatusInternalServerError, "%s: %v", message, err)
+}
+
+func (d *DevJobs) countByState(ctx context.Context) (map[string]int, error) {
+	rows, err := d.db.QueryContext(ctx, fmt.Sprintf(`SELECT state, count(*) FROM %s GROUP BY state`, d.table("t_")))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := map[string]int{}
+	for rows.Next() {
+		var state string
+		var count int
+		if err := rows.Scan(&state, &count); err != nil {
+			return nil, err
+		}
+		counts[state] = count
+	}
+	return counts, rows.Err()
+}
+
+const devJobColumns = `task_id, task_name, state, attempts, jsonb_pretty(params), jsonb_pretty(completed_payload), enqueue_at`
+
+func (j *devJob) scan(scan func(...any) error) error {
+	return scan(&j.ID, &j.Name, &j.State, &j.Attempts, &j.Params, &j.Result, &j.CreatedAt)
+}
+
+func (d *DevJobs) list(ctx context.Context, state string) ([]devJob, error) {
+	// Task ids start with the time, so this puts the newest first.
+	rows, err := d.db.QueryContext(ctx, fmt.Sprintf(
+		`SELECT %s FROM %s WHERE $1 = '' OR state = $1 ORDER BY task_id DESC LIMIT %d`,
+		devJobColumns, d.table("t_"), maxDevJobs,
+	), state)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var jobs []devJob
+	for rows.Next() {
+		var job devJob
+		if err := job.scan(rows.Scan); err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, rows.Err()
+}
+
+func (d *DevJobs) get(ctx context.Context, id string) (devJob, error) {
+	var job devJob
+	err := job.scan(d.db.QueryRowContext(ctx, fmt.Sprintf(
+		`SELECT %s FROM %s WHERE task_id::text = $1`, devJobColumns, d.table("t_"),
+	), id).Scan)
+	return job, err
+}
+
+func (d *DevJobs) runs(ctx context.Context, id string) ([]devJobRun, error) {
+	rows, err := d.db.QueryContext(ctx, fmt.Sprintf(
+		`SELECT attempt, state, started_at, coalesce(completed_at, failed_at), jsonb_pretty(failure_reason)
+		FROM %s WHERE task_id::text = $1 ORDER BY attempt`, d.table("r_"),
+	), id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var runs []devJobRun
+	for rows.Next() {
+		var run devJobRun
+		if err := rows.Scan(&run.Attempt, &run.State, &run.StartedAt, &run.EndedAt, &run.Failure); err != nil {
+			return nil, err
+		}
+		runs = append(runs, run)
+	}
+	return runs, rows.Err()
+}
+
+func (d *DevJobs) steps(ctx context.Context, id string) ([]devJobStep, error) {
+	rows, err := d.db.QueryContext(ctx, fmt.Sprintf(
+		`SELECT checkpoint_name, jsonb_pretty(state), updated_at
+		FROM %s WHERE task_id::text = $1 ORDER BY updated_at`, d.table("c_"),
+	), id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var steps []devJobStep
+	for rows.Next() {
+		var step devJobStep
+		if err := rows.Scan(&step.Name, &step.Result, &step.SavedAt); err != nil {
+			return nil, err
+		}
+		steps = append(steps, step)
+	}
+	return steps, rows.Err()
+}
+
+// canCancel reports whether the job still has work to do.
+func (j devJob) canCancel() bool {
+	return j.State == "pending" || j.State == "running" || j.State == "sleeping"
+}
+
+func formatTime(t sql.NullTime) string {
+	if !t.Valid {
+		return "-"
+	}
+	return t.Time.Local().Format("2006-01-02 15:04:05")
+}

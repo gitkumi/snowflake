@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0  # needs full tag history to find the previous version
 
@@ -24,14 +24,14 @@ jobs:
       contents: write  # required to create the GitHub Release
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.26.1'
+          go-version: '1.27.5'
 
       - name: Install dependencies
         run: |
@@ -56,7 +56,7 @@ jobs:
         run: GOPROXY=proxy.golang.org go list -m github.com/gitkumi/snowflake@${{ steps.get_version.outputs.VERSION }}
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: ${{ steps.get_version.outputs.VERSION }}
           files: |

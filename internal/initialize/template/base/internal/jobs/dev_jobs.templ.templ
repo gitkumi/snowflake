@@ -1,0 +1,90 @@
+package jobs
+
+import (
+	"database/sql"
+	"fmt"
+
+	ui "{{ .Module }}/internal/html/ui"
+)
+
+templ devJobsList(queue string, state string, counts map[string]int, jobs []devJob) {
+	@ui.DevPage("Jobs — Dev Jobs") {
+		<div>Dev Jobs (queue { queue })</div>
+		<div class="actions">
+			<a href="/dev/jobs">[all]</a>
+			for _, name := range devJobStates {
+				<a href={ templ.SafeURL("/dev/jobs?state=" + name) }>{ fmt.Sprintf("[%s %d]", name, counts[name]) }</a>
+			}
+		</div>
+		<hr/>
+		if len(jobs) == 0 {
+			if state == "" {
+				<div>No jobs yet.</div>
+			} else {
+				<div>No { state } jobs.</div>
+			}
+		}
+		for _, job := range jobs {
+			<div style="margin: 4px 0;">
+				<a href={ templ.SafeURL("/dev/jobs/" + job.ID) }>
+					{ job.CreatedAt.Local().Format("15:04:05") } { job.Name } { job.State }
+				</a>
+			</div>
+		}
+		if len(jobs) == maxDevJobs {
+			<div class="null" style="margin-top: 12px;">{ fmt.Sprintf("Only the newest %d are shown.", maxDevJobs) }</div>
+		}
+	}
+}
+
+templ devJobsShow(job devJob, runs []devJobRun, steps []devJobStep) {
+	@ui.DevPage(job.Name + " — Dev Jobs") {
+		<div>
+			<a href="/dev/jobs">&lt;- Jobs</a>
+		</div>
+		<div style="margin-top: 24px;">
+			<div>{ "Job: " + job.Name }</div>
+			<div>{ "ID: " + job.ID }</div>
+			<div>{ "State: " + job.State }</div>
+			<div>{ fmt.Sprintf("Attempts: %d", job.Attempts) }</div>
+			<div>{ "Created: " + formatTime(sql.NullTime{Time: job.CreatedAt, Valid: true}) }</div>
+		</div>
+		<div class="actions">
+			if job.State == "failed" {
+				<form method="POST" action={ templ.SafeURL("/dev/jobs/" + job.ID + "/retry") }>
+					@ui.LinkButton("submit", "retry", templ.Attributes{})
+				</form>
+			}
+			if job.canCancel() {
+				<form method="POST" action={ templ.SafeURL("/dev/jobs/" + job.ID + "/cancel") }>
+					@ui.LinkButton("submit", "cancel", templ.Attributes{})
+				</form>
+			}
+		</div>
+		<hr/>
+		<div>Params</div>
+		<pre>{ job.Params }</pre>
+		if job.Result.Valid {
+			<hr/>
+			<div>Result</div>
+			<pre>{ job.Result.String }</pre>
+		}
+		<hr/>
+		<div>Runs</div>
+		for _, run := range runs {
+			<div class="line">{ fmt.Sprintf("%d. %s, %s to %s", run.Attempt, run.State, formatTime(run.StartedAt), formatTime(run.EndedAt)) }</div>
+			if run.Failure.Valid {
+				<pre style="color: red;">{ run.Failure.String }</pre>
+			}
+		}
+		<hr/>
+		<div>Steps saved</div>
+		if len(steps) == 0 {
+			<div class="line null">None.</div>
+		}
+		for _, step := range steps {
+			<div class="line">{ step.Name }</div>
+			<pre>{ step.Result.String }</pre>
+		}
+	}
+}

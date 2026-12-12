@@ -1,0 +1,84 @@
+package main
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"{{ .Module }}/cmd/app/env"
+
+	"github.com/gin-gonic/gin"
+)
+
+// Other sites may call the API, but may not read the pages.
+func TestCrossOriginRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	s := &server{logger: slog.New(slog.DiscardHandler), vars: &env.Vars{}}
+	router := s.newRouter()
+
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Origin", "https://other.example")
+		if method == http.MethodOptions {
+			req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := request(http.MethodOptions, "/api/anything")
+	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") == "" {
+		t.Errorf("a browser's preflight request got status %d and headers %v", rec.Code, rec.Header())
+	}
+	rec = request(http.MethodGet, "/")
+	{{- if .Templ }}
+	if rec.Code != http.StatusOK {
+		t.Errorf("the first page gave status %d", rec.Code)
+	}
+	{{- end }}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Error("other sites can read the pages")
+	}
+}
+
+func TestLoggerWritesJSONInProduction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	stdout := os.Stdout
+	os.Stdout = file
+	defer func() { os.Stdout = stdout }()
+
+	logger := newLogger(&env.Vars{Environment: "production", LogLevel: slog.LevelInfo})
+	logger.Debug("hidden")
+	logger.Warn("disk is full", slog.Group("disk", "level", "high"))
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line map[string]any
+	// This fails on more than one line too, so it shows that Debug wrote nothing.
+	if err := json.Unmarshal(content, &line); err != nil {
+		t.Fatalf("%v in %s", err, content)
+	}
+	{{- if eq .Cloud "gcp" }}
+	// Cloud Logging looks for these names.
+	if line["severity"] != "WARNING" || line["message"] != "disk is full" {
+	{{- else }}
+	if line["level"] != "WARN" || line["msg"] != "disk is full" {
+	{{- end }}
+		t.Errorf("got %s", content)
+	}
+	if disk, ok := line["disk"].(map[string]any); !ok || disk["level"] != "high" {
+		t.Errorf("a group should stay as it is, got %s", content)
+	}
+}

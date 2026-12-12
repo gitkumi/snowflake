@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+{{- if eq .Database.String "sqlite3" }}
+	"strings"
+{{- end }}
 	"time"
 {{- if ne .Database.String "none" }}
 
@@ -13,6 +16,9 @@ import (
 
 type Config struct {
 	DatabaseConnString string
+	// MaxConns is the most connections to keep open at once. Every instance of
+	// the app has its own, and they share the server's limit.
+	MaxConns int
 }
 
 // NewDB opens a database connection pool and verifies it is reachable.
@@ -20,13 +26,17 @@ type Config struct {
 // sql.Open is lazy and never contacts the server, so NewDB pings the database
 // to fail fast on a bad connection string or an unreachable host.
 func NewDB(ctx context.Context, cfg *Config) (*sql.DB, error) {
+{{- if eq .Database.String "sqlite3" }}
+	db, err := sql.Open("{{ .Database.SQLDriver }}", withSQLiteDefaults(cfg.DatabaseConnString))
+{{- else }}
 	db, err := sql.Open("{{ .Database.SQLDriver }}", cfg.DatabaseConnString)
+{{- end }}
 	if err != nil {
 		return nil, err
 	}
 
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(25)
+	db.SetMaxOpenConns(cfg.MaxConns)
+	db.SetMaxIdleConns(cfg.MaxConns)
 	db.SetConnMaxLifetime(2 * time.Minute)
 
 	if err := db.PingContext(ctx); err != nil {
@@ -36,3 +46,27 @@ func NewDB(ctx context.Context, cfg *Config) (*sql.DB, error) {
 
 	return db, nil
 }
+{{- if eq .Database.String "sqlite3" }}
+
+// withSQLiteDefaults turns on two things that SQLite leaves off. With a
+// write-ahead log, reads go on during a write. And without the second, SQLite
+// takes foreign keys but does not enforce them.
+//
+// An option already in the connection string wins.
+func withSQLiteDefaults(connString string) string {
+	for _, option := range []struct{ name, alias, value string }{
+		{"_journal_mode", "_journal", "WAL"},
+		{"_foreign_keys", "_fk", "on"},
+	} {
+		if strings.Contains(connString, option.name+"=") || strings.Contains(connString, option.alias+"=") {
+			continue
+		}
+		separator := "?"
+		if strings.Contains(connString, "?") {
+			separator = "&"
+		}
+		connString += separator + option.name + "=" + option.value
+	}
+	return connString
+}
+{{- end }}

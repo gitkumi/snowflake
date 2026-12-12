@@ -1,9 +1,9 @@
 package main
 
 import (
-	"log"
+	"fmt"
+	"os"
 
-	"github.com/gitkumi/snowflake/internal/command/generate"
 	"github.com/gitkumi/snowflake/internal/command/run"
 	"github.com/gitkumi/snowflake/internal/command/tui"
 	"github.com/gitkumi/snowflake/internal/command/version"
@@ -14,6 +14,9 @@ func main() {
 	cmd := &cobra.Command{
 		Use:   "snowflake",
 		Short: "Snowflake is an opinionated Go web application generator.",
+		// main prints the error; the usage text would bury it.
+		SilenceErrors: true,
+		SilenceUsage:  true,
 		Run: func(cmd *cobra.Command, args []string) {
 			cmd.Help()
 		},
@@ -23,9 +26,9 @@ func main() {
 	cmd.AddCommand(run.Command())
 	cmd.AddCommand(tui.Command())
 	cmd.AddCommand(version.Command())
-	cmd.AddCommand(generate.Command())
 
 	if err := cmd.Execute(); err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, "snowflake:", err)
+		os.Exit(1)
 	}
 }

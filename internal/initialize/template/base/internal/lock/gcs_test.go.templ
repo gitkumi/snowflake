@@ -1,0 +1,88 @@
+package lock
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// fakeGCS is a bucket with one file. As Cloud Storage does, it refuses a write
+// whose condition does not hold.
+type fakeGCS struct {
+	mu         sync.Mutex
+	data       []byte
+	generation int
+}
+
+func (f *fakeGCS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if !strings.HasPrefix(r.URL.Path, "/upload/") {
+		if f.generation == 0 {
+			http.Error(w, "no such object", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("X-Goog-Generation", strconv.Itoa(f.generation))
+		_, _ = w.Write(f.data)
+		return
+	}
+
+	// 0 stands for no file.
+	switch r.URL.Query().Get("ifGenerationMatch") {
+	case "":
+		http.Error(w, "a write without a condition", http.StatusBadRequest)
+		return
+	case strconv.Itoa(f.generation):
+	default:
+		http.Error(w, "the condition does not hold", http.StatusPreconditionFailed)
+		return
+	}
+	// The first part holds the file's details and the second its content.
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	parts := multipart.NewReader(r.Body, params["boundary"])
+	var data []byte
+	for range 2 {
+		part, err := parts.NextPart()
+		if err == nil {
+			data, err = io.ReadAll(part)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	f.data = data
+	f.generation++
+	// The client compares the checksum with its own.
+	sum := crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli))
+	checksum := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, sum))
+	_, _ = fmt.Fprintf(w, `{"name": "lock.json", "bucket": "database", "generation": "%d", "crc32c": "%s"}`, f.generation, checksum)
+}
+
+func TestBucket(t *testing.T) {
+	server := httptest.NewServer(&fakeGCS{})
+	defer server.Close()
+	t.Setenv("STORAGE_EMULATOR_HOST", server.URL)
+
+	bucket, err := NewBucket(t.Context(), "database", "lock.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bucket.Close()
+	testBucket(t, bucket)
+}

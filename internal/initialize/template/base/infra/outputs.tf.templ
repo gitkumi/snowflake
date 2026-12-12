@@ -1,0 +1,4 @@
+output "url" {
+  description = "Where the app answers."
+  value       = google_cloud_run_v2_service.web.uri
+}

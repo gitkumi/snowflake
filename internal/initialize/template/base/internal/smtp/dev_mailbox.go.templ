@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 {{- if .DevMailboxDashboard }}
@@ -25,6 +26,7 @@ type StoredEmail struct {
 	From      string
 	Subject   string
 	Body      string
+	HTML      string
 	CreatedAt time.Time
 }
 
@@ -62,6 +64,7 @@ func (m *DevMailbox) Send(ctx context.Context, email Email) error {
 		From:      m.from,
 		Subject:   email.Subject,
 		Body:      email.Body,
+		HTML:      email.HTML,
 		CreatedAt: time.Now(),
 	})
 
@@ -98,6 +101,16 @@ func (m *DevMailbox) List() []StoredEmail {
 	copy(out, m.emails)
 	slices.Reverse(out)
 	return out
+}
+
+// Search returns the stored emails that hold query in their address, subject or
+// text, newest first. Case does not matter, and an empty query finds them all.
+func (m *DevMailbox) Search(query string) []StoredEmail {
+	query = strings.ToLower(strings.TrimSpace(query))
+	return slices.DeleteFunc(m.List(), func(e StoredEmail) bool {
+		text := strings.Join([]string{e.To, e.Subject, e.Body, e.HTML}, "\n")
+		return !strings.Contains(strings.ToLower(text), query)
+	})
 }
 
 // Get returns a single email by ID.

@@ -13,15 +13,18 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestRoutesSend(t *testing.T) {
-	t.Setenv("GIN_MODE", gin.TestMode)
+func newTestMailbox(t *testing.T) *DevMailbox {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
-
-	store := NewDevMailbox(
+	return NewDevMailbox(
 		"dev@example.com",
 		filepath.Join(t.TempDir(), "mailbox.json"),
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
+}
+
+func TestRoutesSend(t *testing.T) {
+	store := newTestMailbox(t)
 
 	router := gin.New()
 	store.Routes(router.Group("/dev/mailbox"))
@@ -60,14 +63,7 @@ func TestRoutesSend(t *testing.T) {
 }
 
 func TestHandleSendValidation(t *testing.T) {
-	t.Setenv("GIN_MODE", gin.TestMode)
-	gin.SetMode(gin.TestMode)
-
-	store := NewDevMailbox(
-		"dev@example.com",
-		filepath.Join(t.TempDir(), "mailbox.json"),
-		slog.New(slog.NewTextHandler(io.Discard, nil)),
-	)
+	store := newTestMailbox(t)
 
 	router := gin.New()
 	router.POST("/dev/mailbox/send", handleSend(store))
@@ -88,5 +84,46 @@ func TestHandleSendValidation(t *testing.T) {
 	}
 	if got := len(store.List()); got != 0 {
 		t.Fatalf("expected no stored emails, got %d", got)
+	}
+}
+
+func TestHandleListSearches(t *testing.T) {
+	store := newTestMailbox(t)
+	for _, subject := range []string{"Welcome aboard", "Your receipt"} {
+		if err := store.Send(t.Context(), Email{To: "ada@example.com", Subject: subject, Body: "Hello."}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	router := gin.New()
+	store.Routes(router.Group("/dev/mailbox"))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dev/mailbox?q=RECEIPT", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "Your receipt") || strings.Contains(body, "Welcome aboard") {
+		t.Fatalf("expected only the email that matches, got %q", body)
+	}
+}
+
+func TestHandleShowSandboxesHTML(t *testing.T) {
+	store := newTestMailbox(t)
+	if err := store.Send(t.Context(), Email{To: "ada@example.com", Subject: "Hi", Body: "Hi", HTML: "<script>alert(1)</script>"}); err != nil {
+		t.Fatal(err)
+	}
+
+	router := gin.New()
+	store.Routes(router.Group("/dev/mailbox"))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dev/mailbox/1", nil))
+
+	body := rec.Body.String()
+	if !strings.Contains(body, `sandbox=""`) {
+		t.Fatalf("expected the preview to be sandboxed, got %q", body)
+	}
+	if strings.Contains(body, "<script>") {
+		t.Fatalf("expected the HTML to be escaped, got %q", body)
 	}
 }

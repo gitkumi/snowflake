@@ -8,24 +8,25 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
+	"{{ .Module }}/cmd/app/env"
 {{- if .SMTP }}
-	"{{ .Name }}/internal/smtp"
+	"{{ .Module }}/internal/smtp"
 {{- end }}
 {{- if .Storage }}
-	"{{ .Name }}/internal/storage"
+	"{{ .Module }}/internal/storage"
+{{- end }}
+{{- if .HasCloud }}
+	"{{ .Module }}/internal/secrets"
 {{- end }}
 {{- if .HasJobs }}
 	"github.com/earendil-works/absurd/sdks/go/absurd"
-{{- end }}
-{{- if eq .KeyValueStore "redis" }}
-	"github.com/redis/go-redis/v9"
-{{- else if eq .KeyValueStore "valkey" }}
-	"github.com/valkey-io/valkey-go"
 {{- end }}
 	"github.com/gin-gonic/gin"
 )
@@ -34,11 +35,6 @@ import (
 type server struct {
 {{- if ne .Database.String "none" }}
 	db      *sql.DB
-{{- end }}
-{{- if eq .KeyValueStore "redis" }}
-	redis   *redis.Client
-{{- else if eq .KeyValueStore "valkey" }}
-	valkey  valkey.Client
 {{- end }}
 	logger  *slog.Logger
 {{- if .SMTP }}
@@ -50,8 +46,10 @@ type server struct {
 {{- if .HasJobs }}
 	jobs    *absurd.Client
 {{- end }}
-	baseURL string
-	port    int
+{{- if .HasCloud }}
+	secrets secrets.SecretManager
+{{- end }}
+	vars    *env.Vars
 	router  *gin.Engine
 }
 
@@ -59,11 +57,6 @@ type server struct {
 func newServer(
 {{- if ne .Database.String "none" }}
 	db *sql.DB,
-{{- end }}
-{{- if eq .KeyValueStore "redis" }}
-	redis *redis.Client,
-{{- else if eq .KeyValueStore "valkey" }}
-	vk valkey.Client,
 {{- end }}
 	logger *slog.Logger,
 {{- if .SMTP }}
@@ -75,20 +68,16 @@ func newServer(
 {{- if .HasJobs }}
 	jobsClient *absurd.Client,
 {{- end }}
-	baseURL string,
-	port int,
-	ginMode string,
+{{- if .HasCloud }}
+	secretManager secrets.SecretManager,
+{{- end }}
+	vars *env.Vars,
 ) *server {
-	gin.SetMode(ginMode)
+	gin.SetMode(vars.GinMode)
 
 	s := &server{
 {{- if ne .Database.String "none" }}
 		db:            db,
-{{- end }}
-{{- if eq .KeyValueStore "redis" }}
-		redis:         redis,
-{{- else if eq .KeyValueStore "valkey" }}
-		valkey:        vk,
 {{- end }}
 		logger:        logger,
 {{- if .SMTP }}
@@ -100,8 +89,10 @@ func newServer(
 {{- if .HasJobs }}
 		jobs:          jobsClient,
 {{- end }}
-		baseURL:       baseURL,
-		port:          port,
+{{- if .HasCloud }}
+		secrets:       secretManager,
+{{- end }}
+		vars:          vars,
 	}
 
 	// Setup router with routes
@@ -110,10 +101,20 @@ func newServer(
 	return s
 }
 
-// run starts the HTTP server with graceful shutdown
+// shutdownTimeout is how long open requests{{ if .HasJobs }} and running jobs{{ end }} get to finish.
+// Cloud Run kills the app 10 seconds after it asks it to stop.
+{{- if .HasLitestream }} Litestream
+// needs some of that time to send the last changes.
+const shutdownTimeout = 5 * time.Second
+{{- else }}
+const shutdownTimeout = 8 * time.Second
+{{- end }}
+
+// run starts the {{ if .HasJobs }}parts of the app that APP_ROLE names{{ else }}HTTP server{{ end }} and blocks until {{ if .HasJobs }}they have{{ else }}it has{{ end }} shut down,
+// either because {{ if .HasJobs }}the server{{ else }}it{{ end }} failed or because the process got SIGINT or SIGTERM.
 func (s *server) run() error {
 	srv := &http.Server{
-		Addr:         fmt.Sprintf(":%d", s.port),
+		Addr:         net.JoinHostPort(s.vars.ListenHost, strconv.Itoa(s.vars.Port)),
 		Handler:      s.router,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
@@ -124,7 +125,13 @@ func (s *server) run() error {
 	defer stop()
 
 {{- if .HasJobs }}
+
+	workerDone := make(chan struct{})
 	go func() {
+		defer close(workerDone)
+		if s.vars.Role == env.RoleWeb {
+			return
+		}
 		s.logger.Info("background worker started")
 		if err := s.jobs.RunWorker(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("worker error", "error", err)
@@ -133,23 +140,42 @@ func (s *server) run() error {
 	}()
 {{- end }}
 
+	serveErr := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
-
-		s.logger.Info("shutting down server...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			s.logger.Error("server shutdown error", "error", err)
+{{- if .HasJobs }}
+		if s.vars.Role == env.RoleWorker {
+			return
 		}
+{{- end }}
+		s.logger.Info("server starting", "address", fmt.Sprintf("http://%s:%d", s.vars.BaseURL, s.vars.Port))
+		serveErr <- srv.ListenAndServe()
 	}()
 
-	s.logger.Info("server starting", "address", fmt.Sprintf("http://%s:%d", s.baseURL, s.port))
-
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("listen and serve: %w", err)
+	var errs []error
+	select {
+	case err := <-serveErr:
+		errs = append(errs, fmt.Errorf("listen and serve: %w", err))
+	case <-ctx.Done():
+		s.logger.Info("shutting down server...")
 	}
+	// Restore the default signals, so a second Ctrl+C stops the app at once.
+	stop()
 
-	return nil
+	// ListenAndServe returns as soon as Shutdown starts, so wait for Shutdown
+	// itself: returning earlier would cut off the requests still open.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		errs = append(errs, fmt.Errorf("shut down server: %w", err))
+	}
+{{- if .HasJobs }}
+
+	select {
+	case <-workerDone:
+	case <-shutdownCtx.Done():
+		errs = append(errs, errors.New("stopped before every job finished; Absurd will run them again"))
+	}
+{{- end }}
+
+	return errors.Join(errs...)
 }

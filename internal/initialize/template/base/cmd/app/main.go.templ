@@ -1,7 +1,7 @@
 package main
 
 import (
-{{- if or (ne .Database.String "none") .Storage }}
+{{- if or (ne .Database.String "none") .Storage .HasCloud }}
 	"context"
 {{- end }}
 	"errors"
@@ -10,25 +10,23 @@ import (
 	"log/slog"
 	"os"
 
-	"{{ .Name }}/cmd/app/env"
+	"{{ .Module }}/cmd/app/env"
 	"github.com/joho/godotenv"
 	"github.com/lmittmann/tint"
 {{- if ne .Database.String "none" }}
-	"{{ .Name }}/internal/db"
+	"{{ .Module }}/internal/db"
 {{- end }}
 {{- if .SMTP }}
-	"{{ .Name }}/internal/smtp"
+	"{{ .Module }}/internal/smtp"
 {{- end }}
 {{- if .Storage }}
-	"{{ .Name }}/internal/storage"
+	"{{ .Module }}/internal/storage"
 {{- end }}
 {{- if .HasJobs }}
-	"{{ .Name }}/internal/jobs"
+	"{{ .Module }}/internal/jobs"
 {{- end }}
-{{- if eq .KeyValueStore "redis" }}
-	"github.com/redis/go-redis/v9"
-{{- else if eq .KeyValueStore "valkey" }}
-	"github.com/valkey-io/valkey-go"
+{{- if .HasCloud }}
+	"{{ .Module }}/internal/secrets"
 {{- end }}
 )
 
@@ -44,22 +42,41 @@ func run() error {
 	if err := godotenv.Load(".env"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("load .env: %w", err)
 	}
-	vars := env.Load()
+	vars, err := env.Load()
+	if err != nil {
+		return fmt.Errorf("read settings: %w", err)
+	}
+	if err := vars.Validate(); err != nil {
+		return err
+	}
 
-	logger := slog.New(tint.NewHandler(os.Stdout, &tint.Options{
-		Level: slog.LevelDebug,
-	}))
+	logger := newLogger(vars)
 	// Make the configured logger the default so package-level slog calls (such
 	// as those in background jobs) share the same handler and destination.
 	slog.SetDefault(logger)
 
-{{- if or (ne .Database.String "none") .Storage }}
+{{- if or (ne .Database.String "none") .Storage .HasCloud }}
 	ctx := context.Background()
+{{- end }}
+
+{{- if .HasCloud }}
+	var secretManager secrets.SecretManager
+	if vars.IsLocal() {
+		secretManager = secrets.NewDevSecretManager("tmp/snowflake_dev_secrets.json")
+	} else {
+		sm, err := secrets.New(ctx, vars.GoogleCloudProject)
+		if err != nil {
+			return fmt.Errorf("create secret manager: %w", err)
+		}
+		defer sm.Close()
+		secretManager = sm
+	}
 {{- end }}
 
 {{- if ne .Database.String "none" }}
 	database, err := db.NewDB(ctx, &db.Config{
 		DatabaseConnString: vars.DatabaseConnString,
+		MaxConns:           vars.DatabaseMaxConns,
 	})
 	if err != nil {
 		return fmt.Errorf("create DB: %w", err)
@@ -69,8 +86,9 @@ func run() error {
 
 {{- if .SMTP }}
 	var mailer smtp.Mailer
-	switch vars.Environment {
-	case "production":
+	if vars.IsLocal() {
+		mailer = smtp.NewDevMailbox(vars.SMTPFrom, "tmp/snowflake_dev_mailbox.json", logger)
+	} else {
 		m, err := smtp.NewSMTPMailer(&smtp.SMTPMailerConfig{
 			Host:     vars.SMTPHost,
 			Port:     vars.SMTPPort,
@@ -82,15 +100,28 @@ func run() error {
 			return fmt.Errorf("create mailer: %w", err)
 		}
 		mailer = m
-	default:
-		mailer = smtp.NewDevMailbox(vars.SMTPFrom, "tmp/snowflake_dev_mailbox.json", logger)
 	}
 {{- end }}
 
 {{- if .Storage }}
 	var stor storage.Storage
-	switch vars.Environment {
-	case "production":
+	if vars.IsLocal() {
+		stor = storage.NewDevStorage(
+			"tmp/snowflake_dev_storage",
+			fmt.Sprintf("http://%s:%d/dev/storage/file", vars.BaseURL, vars.Port),
+			logger,
+		)
+	} else {
+{{- if eq .Cloud "gcp" }}
+		bucket, err := storage.NewGCSStorage(ctx, &storage.GCSStorageConfig{
+			Bucket: vars.GCSBucket,
+		})
+		if err != nil {
+			return fmt.Errorf("create storage: %w", err)
+		}
+		defer bucket.Close()
+		stor = bucket
+{{- else }}
 		s3, err := storage.NewS3Storage(ctx, &storage.S3StorageConfig{
 			AccessKey:   vars.S3AccessKey,
 			SecretKey:   vars.S3SecretKey,
@@ -102,28 +133,8 @@ func run() error {
 			return fmt.Errorf("create storage: %w", err)
 		}
 		stor = s3
-	default:
-		stor = storage.NewDevStorage("tmp/snowflake_dev_storage.json", logger)
-	}
 {{- end }}
-
-{{- if eq .KeyValueStore "redis" }}
-	rdb := redis.NewClient(&redis.Options{
-		Addr:     vars.RedisAddr,
-		Password: vars.RedisPassword,
-		DB:       vars.RedisDB,
-	})
-	defer rdb.Close()
-{{- else if eq .KeyValueStore "valkey" }}
-	vk, err := valkey.NewClient(valkey.ClientOption{
-		InitAddress: []string{vars.ValkeyAddr},
-		Password:    vars.ValkeyPassword,
-		SelectDB:    vars.ValkeyDB,
-	})
-	if err != nil {
-		return fmt.Errorf("create valkey client: %w", err)
 	}
-	defer vk.Close()
 {{- end }}
 
 {{- if .HasJobs }}
@@ -143,11 +154,6 @@ func run() error {
 {{- if ne .Database.String "none" }}
 		database,
 {{- end }}
-{{- if eq .KeyValueStore "redis" }}
-		rdb,
-{{- else if eq .KeyValueStore "valkey" }}
-		vk,
-{{- end }}
 		logger,
 {{- if .SMTP }}
 		mailer,
@@ -158,24 +164,33 @@ func run() error {
 {{- if .HasJobs }}
 		jobsClient,
 {{- end }}
-		vars.BaseURL,
-		vars.Port,
-		vars.GinMode,
+{{- if .HasCloud }}
+		secretManager,
+{{- end }}
+		vars,
 	)
 
+{{- if .HasDevRoutes }}
+
+	// The /dev pages have no login. See localOnly for what keeps others out.
+	if vars.IsLocal() {
+		dev := srv.router.Group("/dev", localOnly())
 {{- if .DevDBDashboard }}
-	if vars.Environment == "development" {
-		db.NewDevDB(database, logger).Routes(srv.router.Group("/dev/db"))
-	}
+		db.NewDevDB(database, logger).Routes(dev.Group("/db"))
 {{- end }}
 {{- if .DevMailboxDashboard }}
-	if dm, ok := mailer.(*smtp.DevMailbox); ok {
-		dm.Routes(srv.router.Group("/dev/mailbox"))
-	}
+		if mailbox, ok := mailer.(*smtp.DevMailbox); ok {
+			mailbox.Routes(dev.Group("/mailbox"))
+		}
 {{- end }}
-{{- if .DevStorageDashboard }}
-	if ds, ok := stor.(*storage.DevStorage); ok {
-		ds.Routes(srv.router.Group("/dev/storage"))
+{{- if .Storage }}
+		if files, ok := stor.(*storage.DevStorage); ok {
+			files.Routes(dev.Group("/storage"))
+		}
+{{- end }}
+{{- if .DevJobsDashboard }}
+		jobs.NewDevJobs(jobsClient, database, logger).Routes(dev.Group("/jobs"))
+{{- end }}
 	}
 {{- end }}
 
@@ -185,3 +200,46 @@ func run() error {
 
 	return nil
 }
+
+{{- if eq .Cloud "gcp" }}
+// newLogger writes colored text in development and, everywhere else, JSON that
+// Cloud Logging can read.
+{{- else }}
+// newLogger writes colored text in development and JSON everywhere else.
+{{- end }}
+func newLogger(vars *env.Vars) *slog.Logger {
+	if vars.IsLocal() {
+		return slog.New(tint.NewTextHandler(os.Stdout, &tint.Options{Level: vars.LogLevel}))
+	}
+{{- if eq .Cloud "gcp" }}
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level:       vars.LogLevel,
+		ReplaceAttr: cloudLoggingAttr,
+	}))
+}
+
+// cloudLoggingAttr gives the level and the message the names that Cloud Logging
+// looks for. Without them, it shows every line at the same severity.
+func cloudLoggingAttr(groups []string, attr slog.Attr) slog.Attr {
+	if len(groups) > 0 {
+		return attr
+	}
+	switch attr.Key {
+	case slog.LevelKey:
+		level, ok := attr.Value.Any().(slog.Level)
+		if !ok {
+			return attr
+		}
+		if level == slog.LevelWarn {
+			return slog.String("severity", "WARNING")
+		}
+		return slog.String("severity", level.String())
+	case slog.MessageKey:
+		attr.Key = "message"
+	}
+	return attr
+}
+{{- else }}
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: vars.LogLevel}))
+}
+{{- end }}

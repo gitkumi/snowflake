@@ -2,6 +2,7 @@ package initialize
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -28,24 +29,21 @@ func (d Database) String() string {
 }
 
 func (d Database) IsValid() bool {
-	for _, db := range AllDatabases {
-		if db == d {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(AllDatabases, d)
 }
 
+// ConnString returns the connection string for the generated .env. The port is a
+// reference to DB_PORT, which devenv.yaml reads too, so one edit moves both.
 func (d Database) ConnString(projectName string) string {
 	switch d {
 	case DatabaseSQLite3:
 		return projectName + "_dev.db"
 	case DatabasePostgres:
-		return fmt.Sprintf("user=postgres password=postgres dbname=%s host=localhost port=5432 sslmode=disable", projectName)
+		return fmt.Sprintf("user=postgres password=postgres dbname=%s host=localhost port=${DB_PORT} sslmode=disable", projectName)
 	case DatabaseMySQL:
-		return fmt.Sprintf("mysql:mysql@tcp(localhost:3306)/%s?parseTime=true", projectName)
+		return fmt.Sprintf("mysql:mysql@tcp(localhost:${DB_PORT})/%s?parseTime=true", projectName)
 	case DatabaseMariaDB:
-		return fmt.Sprintf("mariadb:mariadb@tcp(localhost:3306)/%s?parseTime=true", projectName)
+		return fmt.Sprintf("mariadb:mariadb@tcp(localhost:${DB_PORT})/%s?parseTime=true", projectName)
 	default:
 		return ""
 	}
@@ -63,6 +61,18 @@ func (d Database) Driver() string {
 		return "mysql"
 	default:
 		return ""
+	}
+}
+
+// Port returns the port the database server listens on, or 0 without a server.
+func (d Database) Port() int {
+	switch d {
+	case DatabasePostgres:
+		return 5432
+	case DatabaseMySQL, DatabaseMariaDB:
+		return 3306
+	default:
+		return 0
 	}
 }
 
@@ -115,33 +125,6 @@ func (d Database) Import() string {
 	}
 }
 
-type KeyValueStore string
-
-const (
-	KeyValueStoreNone   KeyValueStore = "none"
-	KeyValueStoreRedis  KeyValueStore = "redis"
-	KeyValueStoreValkey KeyValueStore = "valkey"
-)
-
-var AllKeyValueStores = []KeyValueStore{
-	KeyValueStoreNone,
-	KeyValueStoreRedis,
-	KeyValueStoreValkey,
-}
-
-func (k KeyValueStore) IsValid() bool {
-	for _, kvs := range AllKeyValueStores {
-		if kvs == k {
-			return true
-		}
-	}
-	return false
-}
-
-func (k KeyValueStore) String() string {
-	return string(k)
-}
-
 type JobProcessor string
 
 const (
@@ -155,16 +138,44 @@ var AllJobProcessors = []JobProcessor{
 }
 
 func (j JobProcessor) IsValid() bool {
-	for _, jp := range AllJobProcessors {
-		if jp == j {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(AllJobProcessors, j)
 }
 
 func (j JobProcessor) String() string {
 	return string(j)
+}
+
+// Cloud is where the project runs. It brings the infrastructure code for OpenTofu,
+// `make deploy` and the cloud's own secret manager and file storage.
+type Cloud string
+
+const (
+	CloudNone Cloud = "none"
+	CloudGCP  Cloud = "gcp"
+)
+
+var AllClouds = []Cloud{
+	CloudNone,
+	CloudGCP,
+}
+
+func (c Cloud) IsValid() bool {
+	return slices.Contains(AllClouds, c)
+}
+
+func (c Cloud) String() string {
+	return string(c)
+}
+
+// Databases lists the databases that the project can use on this cloud. Cloud SQL
+// has no MariaDB.
+func (c Cloud) Databases() []Database {
+	switch c {
+	case CloudGCP:
+		return []Database{DatabaseNone, DatabaseSQLite3, DatabasePostgres, DatabaseMySQL}
+	default:
+		return AllDatabases
+	}
 }
 
 type ContainerRuntime string
@@ -180,12 +191,7 @@ var AllContainerRuntimes = []ContainerRuntime{
 }
 
 func (c ContainerRuntime) IsValid() bool {
-	for _, runtime := range AllContainerRuntimes {
-		if runtime == c {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(AllContainerRuntimes, c)
 }
 
 func (c ContainerRuntime) String() string {
@@ -212,12 +218,12 @@ func ParseDatabase(value string) (Database, error) {
 	return parseEnum[Database](value, DatabaseNone, "database type", AllDatabases)
 }
 
-func ParseKeyValueStore(value string) (KeyValueStore, error) {
-	return parseEnum[KeyValueStore](value, KeyValueStoreNone, "key-value store", AllKeyValueStores)
-}
-
 func ParseContainerRuntime(value string) (ContainerRuntime, error) {
 	return parseEnum[ContainerRuntime](value, ContainerRuntimePodman, "container runtime", AllContainerRuntimes)
+}
+
+func ParseCloud(value string) (Cloud, error) {
+	return parseEnum[Cloud](value, CloudNone, "cloud", AllClouds)
 }
 
 func ParseJobProcessor(value string) (JobProcessor, error) {

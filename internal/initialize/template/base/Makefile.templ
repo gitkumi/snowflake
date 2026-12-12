@@ -1,174 +1,316 @@
 APP_NAME := app
 APP_DIR := cmd/app
 BUILD_DIR := bin
+{{- if .HasDockerfile }}
 CONTAINER_RUNTIME := {{ .ContainerRuntime.String }}
+{{- end }}
+{{- if .HasDevEnv }}
+COMPOSE := $(CONTAINER_RUNTIME) compose -f devenv.yaml
+{{- end }}
+{{- if .HasCloud }}
+INFRA := tofu -chdir=infra
+{{- end }}
+{{- if .HasDatabase }}
+QUERIES_DIR := cmd/app/sql/queries
+{{- end }}
+{{- if .HasCloud }}
 
-.PHONY: audit
-audit:
-	go mod tidy -diff
-	go mod verify
-	test -z "$(shell gofmt -l .)"
-	go vet ./...
-	go run honnef.co/go/tools/cmd/staticcheck@latest -checks=all,-ST1000,-U1000 ./...
-	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+# Where the app runs. Set the first here. To use another environment, pass
+# DEPLOY_ENV to any infra or deploy command: make deploy DEPLOY_ENV=staging
+GCP_PROJECT :=
+GCP_REGION := us-central1
+DEPLOY_ENV := production
 
-.PHONY: tidy
-tidy:
-	go mod tidy -v
-	go run golang.org/x/tools/cmd/goimports@latest -w -local {{ .Name }} .
+# infra/main.tf builds the same name.
+CLOUD_NAME := {{ .CloudName }}-$(DEPLOY_ENV)
+STATE_BUCKET := $(GCP_PROJECT)-{{ .CloudName }}-tfstate
+STATE := -backend-config=bucket=$(STATE_BUCKET) -backend-config=prefix=$(DEPLOY_ENV)
+export TF_VAR_project := $(GCP_PROJECT)
+export TF_VAR_region := $(GCP_REGION)
+export TF_VAR_environment := $(DEPLOY_ENV)
 
-.PHONY: tools.install
-tools.install:
-	@echo "Installing development tools..."
-	@go install github.com/air-verse/air@latest
-	@go install gotest.tools/gotestsum@latest
-	{{- if ne .Database.String "none" }}
-	@go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
-	{{- end }}
-	{{- if .Templ }}
-	@go install github.com/a-h/templ/cmd/templ@latest
-	{{- end }}
-	@echo "Development tools installed!"
+# Each environment has its own state. Every command that reads it must choose it
+# first, or it would change the environment that the last command used.
+USE_STATE = $(INFRA) init -reconfigure -input=false $(STATE)
+{{- end }}
 
-.PHONY: tools.check
-tools.check:
-	@echo "Checking required tools..."
-	@command -v air >/dev/null 2>&1 || { echo "air is not installed. Run 'make tools.install'"; exit 1; }
-	@command -v gotestsum >/dev/null 2>&1 || { echo "gotestsum is not installed. Run 'make tools.install'"; exit 1; }
-	{{- if ne .Database.String "none" }}
-	@command -v sqlc >/dev/null 2>&1 || { echo "sqlc is not installed. Run 'make tools.install'"; exit 1; }
-	{{- end }}
-	{{- if .Templ }}
-	@command -v templ >/dev/null 2>&1 || { echo "templ is not installed. Run 'make tools.install'"; exit 1; }
-	{{- end }}
-	@command -v {{ .ContainerRuntime.String }} >/dev/null 2>&1 || { echo "{{ .ContainerRuntime.String }} is not installed"; exit 1; }
-	@command -v {{ .ContainerRuntime.String }} compose >/dev/null 2>&1 || { echo "{{ .ContainerRuntime.String }} compose is not installed"; exit 1; }
-	@echo "All required tools are installed!"
+# Tool versions are pinned in go.tool.mod, apart from the app's own modules.
+TOOL := go tool -modfile=go.tool.mod
+{{- if .Templ }}
+# templ is pinned in go.mod: the generator must match the library the app uses.
+TEMPL := go tool templ
+{{- end }}
 
-.PHONY: run
-run:
-	go run ./$(APP_DIR)
+.DEFAULT_GOAL := help
+
+# Targets run in the order they are listed, even under `make -j`.
+.NOTPARALLEL:
+
+.PHONY: help
+help: ## List the commands
+	@awk 'BEGIN { FS = ":.*## " } /^[a-z.]+:.*## / { printf "  %-16s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+
+.PHONY: setup
+setup: .env{{ if .HasDevEnv }} tools.check devenv.up{{ end }}{{ if .HasGenerate }} generate{{ end }}{{ if .HasDatabase }} db.up{{ end }} ## Get a fresh clone ready to run
+	go mod download
+
+.env:
+	cp .env.example .env
 
 .PHONY: dev
-dev:
-	air
+dev: ## Run the app and restart it on save
+	$(TOOL) air
+
+.PHONY: run
+run:{{ if .Templ }} templ{{ end }} ## Run the app once
+	go run ./$(APP_DIR)
+
+.PHONY: build
+build:{{ if .Templ }} templ{{ end }} ## Build the app
+	go build -o $(BUILD_DIR)/$(APP_NAME) ./$(APP_DIR)
+
+.PHONY: clean
+clean: ## Delete build and coverage files
+	rm -rf $(BUILD_DIR) coverage.out coverage.html build-errors.log
+
+{{- if .HasGenerate }}
+
+.PHONY: generate
+generate:{{ if .Templ }} templ{{ end }}{{ if .HasDatabase }} sqlc{{ end }} ## Generate all Go code
+{{- end }}
 
 {{- if .Templ }}
 
 .PHONY: templ
-templ:
-	templ generate
+templ: ## Generate Go from templ files
+	$(TEMPL) generate
 {{- end }}
 
-.PHONY: build
-build:{{- if .Templ }} templ{{- end }}
-	go build -o $(BUILD_DIR)/$(APP_NAME) ./$(APP_DIR)
+{{- if .HasDatabase }}
+
+.PHONY: sqlc
+sqlc: ## Generate Go from SQL queries
+	@if ls $(QUERIES_DIR)/*.sql >/dev/null 2>&1; then \
+		echo "$(TOOL) sqlc generate -f sqlc.yaml"; \
+		$(TOOL) sqlc generate -f sqlc.yaml; \
+	else \
+		echo "sqlc: no queries in $(QUERIES_DIR), skipping"; \
+	fi
+{{- end }}
 
 .PHONY: test
-test:
-	gotestsum -f testname ./...
+test:{{ if .Templ }} templ{{ end }} ## Run the tests
+	$(TOOL) gotestsum -f testname ./...
 
 .PHONY: test.verbose
-test.verbose:
-	gotestsum -f standard-verbose ./...
+test.verbose:{{ if .Templ }} templ{{ end }} ## Run the tests and print all output
+	$(TOOL) gotestsum -f standard-verbose ./...
+
+.PHONY: test.race
+test.race:{{ if .Templ }} templ{{ end }} ## Run the tests with the race detector
+	$(TOOL) gotestsum -f testname -- -race ./...
 
 .PHONY: test.coverage
-test.coverage:
-	gotestsum --format testname -- -coverprofile=coverage.out ./...
+test.coverage:{{ if .Templ }} templ{{ end }} ## Run the tests and write coverage.html
+	$(TOOL) gotestsum -f testname -- -coverprofile=coverage.out ./...
 	go tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report generated: coverage.html"
 
 .PHONY: test.watch
-test.watch:
-	gotestsum -f testname --watch ./...
+test.watch:{{ if .Templ }} templ{{ end }} ## Run the tests again on save
+	$(TOOL) gotestsum -f testname --watch ./...
 
-{{- if ne .Database.String "none" }}
+.PHONY: audit
+audit:{{ if .Templ }} templ{{ end }} ## Check modules, format, and code
+	go mod tidy -diff
+	go mod verify
+	@files=$$(gofmt -l .) || exit 1; \
+	if [ -n "$$files" ]; then \
+		echo "These files are not formatted. Run 'make tidy'."; \
+		echo "$$files"; \
+		exit 1; \
+	fi
+	go vet ./...
+	$(TOOL) staticcheck -checks=all,-ST1000,-U1000 ./...
+	$(TOOL) govulncheck ./...
 
-.PHONY: sqlc
-sqlc:
-	sqlc generate -f sqlc.yaml
+.PHONY: tidy
+tidy:{{ if .Templ }} templ{{ end }} ## Tidy go.mod and format the code
+	go mod tidy -v
+	$(TOOL) goimports -w -local {{ .Module }} .
+
+.PHONY: ci
+ci:{{ if .HasGenerate }} generate{{ end }} audit test build ## Run every check CI needs
+
+{{- if .HasDockerfile }}
+
+.PHONY: tools.check
+tools.check: ## Check that the container tools are installed
+	@command -v $(CONTAINER_RUNTIME) >/dev/null 2>&1 || { echo "$(CONTAINER_RUNTIME) is not installed"; exit 1; }
+	{{- if .HasDevEnv }}
+	@$(CONTAINER_RUNTIME) compose version >/dev/null 2>&1 || { echo "$(CONTAINER_RUNTIME) compose is not installed"; exit 1; }
+	{{- end }}
+{{- end }}
+
+.PHONY: tools.update
+tools.update: ## Update the pinned tools
+	go get -modfile=go.tool.mod tool
+	{{- if .Templ }}
+	go get tool
+	go mod tidy
+	{{- end }}
+
+{{- if .HasDatabase }}
 
 .PHONY: db
-db:
+db:{{ if .Templ }} templ{{ end }} ## List the migrations and what has run
 	go run ./cmd/migrator status
 
 .PHONY: db.up
-db.up:
+db.up:{{ if .Templ }} templ{{ end }} ## Run new migrations
 	go run ./cmd/migrator up
 
 .PHONY: db.down
-db.down:
+db.down:{{ if .Templ }} templ{{ end }} ## Undo the last migration
 	go run ./cmd/migrator down
 
 .PHONY: db.reset
-db.reset:
+db.reset:{{ if .Templ }} templ{{ end }} ## Undo all migrations, then run them again
 	go run ./cmd/migrator reset
+{{- end }}
+
+{{- if eq .Database.String "sqlite3" }}
+
+.PHONY: db.create
+db.create: ## Create the database file
+	touch {{ .Database.ConnString .Name }}
+
+.PHONY: db.drop
+db.drop: ## Delete the database file
+	rm -f {{ .Database.ConnString .Name }} {{ .Database.ConnString .Name }}-journal {{ .Database.ConnString .Name }}-wal {{ .Database.ConnString .Name }}-shm
 {{- end }}
 
 {{- if eq .Database.String "mysql" }}
 
 .PHONY: db.create
-db.create:
+db.create: ## Create the database in the container
 	$(CONTAINER_RUNTIME) exec -i dev_{{ .Name }}_mysql \
-		mysql -uroot -pmysql -e "CREATE DATABASE IF NOT EXISTS {{ .Name }};" || \
-		echo "Database creation failed. Make sure MySQL is running."
+		mysql -uroot -pmysql -e 'CREATE DATABASE IF NOT EXISTS `{{ .Name }}`;'
 
 .PHONY: db.drop
-db.drop:
+db.drop: ## Drop the database in the container
 	$(CONTAINER_RUNTIME) exec -i dev_{{ .Name }}_mysql \
-		mysql -uroot -pmysql -e "DROP DATABASE IF EXISTS {{ .Name }};" || \
-		echo "Database drop failed. Make sure MySQL is running."
+		mysql -uroot -pmysql -e 'DROP DATABASE IF EXISTS `{{ .Name }}`;'
 {{- end }}
 
 {{- if eq .Database.String "mariadb" }}
 
 .PHONY: db.create
-db.create:
+db.create: ## Create the database in the container
 	$(CONTAINER_RUNTIME) exec -i dev_{{ .Name }}_mariadb \
-		mariadb -uroot -pmariadb -e "CREATE DATABASE IF NOT EXISTS {{ .Name }};" || \
-		echo "Database creation failed. Make sure MariaDB is running."
+		mariadb -uroot -pmariadb -e 'CREATE DATABASE IF NOT EXISTS `{{ .Name }}`;'
 
 .PHONY: db.drop
-db.drop:
+db.drop: ## Drop the database in the container
 	$(CONTAINER_RUNTIME) exec -i dev_{{ .Name }}_mariadb \
-		mariadb -uroot -pmariadb -e "DROP DATABASE IF EXISTS {{ .Name }};" || \
-		echo "Database drop failed. Make sure MariaDB is running."
+		mariadb -uroot -pmariadb -e 'DROP DATABASE IF EXISTS `{{ .Name }}`;'
 {{- end }}
 
 {{- if eq .Database.String "postgres" }}
 
 .PHONY: db.create
-db.create:
+db.create: ## Create the database in the container
 	$(CONTAINER_RUNTIME) exec -i dev_{{ .Name }}_postgres \
-		psql -U postgres -c "CREATE DATABASE {{ .Name }};" || \
-		echo "Database creation failed. Make sure PostgreSQL is running."
+		psql -U postgres -c 'CREATE DATABASE "{{ .Name }}";'
 
 .PHONY: db.drop
-db.drop:
+db.drop: ## Drop the database in the container
 	$(CONTAINER_RUNTIME) exec -i dev_{{ .Name }}_postgres \
-		psql -U postgres -c "DROP DATABASE IF EXISTS {{ .Name }};" || \
-		echo "Database drop failed. Make sure PostgreSQL is running."
+		psql -U postgres -c 'DROP DATABASE IF EXISTS "{{ .Name }}";'
 {{- end }}
-
-.PHONY: docker.build
-docker.build:
-	$(CONTAINER_RUNTIME) build -f Dockerfile -t {{ .Name }}-$(APP_NAME):latest .
-
-.PHONY: docker.run
-docker.run:
-	$(CONTAINER_RUNTIME) run --rm -p 8080:8080 -v $(CURDIR)/.env:/app/.env:ro {{ .Name }}-$(APP_NAME):latest
 
 {{- if .HasDevEnv }}
 
 .PHONY: devenv.up
-devenv.up:
-	$(CONTAINER_RUNTIME) compose -f devenv.yaml up -d --wait
+devenv.up: ## Start the dev containers
+	$(COMPOSE) up -d --wait
 
 .PHONY: devenv.down
-devenv.down:
-	$(CONTAINER_RUNTIME) compose -f devenv.yaml down -v
+devenv.down: ## Stop the dev containers and keep their data
+	$(COMPOSE) down
+
+.PHONY: devenv.reset
+devenv.reset: ## Remove the dev containers and delete their data
+	$(COMPOSE) down -v
 
 .PHONY: devenv.logs
-devenv.logs:
-	$(CONTAINER_RUNTIME) compose -f devenv.yaml logs -f
+devenv.logs: ## Follow the dev containers' logs
+	$(COMPOSE) logs -f
+{{- end }}
+
+{{- if .HasDockerfile }}
+
+.PHONY: docker.build
+docker.build: ## Build the app's image
+	$(CONTAINER_RUNTIME) build -f Dockerfile -t {{ .ImageName }}:latest .
+
+.PHONY: docker.run
+docker.run: ## Run the app's image with your .env
+	$(CONTAINER_RUNTIME) run --rm -p 8080:8080 -v $(CURDIR)/.env:/app/.env:ro {{ .ImageName }}:latest{{ if .HasLitestream }} \
+		sh -c './migrator up && exec ./main'{{ end }}
+{{- end }}
+
+{{- if .HasCloud }}
+
+.PHONY: deploy
+deploy: cloud.check ## Build the app{{ if .HasLitestream }}, try the migrations{{ else if .HasDatabase }}, run the migrations{{ end }} and release it
+	CLOUD_NAME=$(CLOUD_NAME) CONTAINER_RUNTIME=$(CONTAINER_RUNTIME) \
+		GCP_PROJECT=$(GCP_PROJECT) GCP_REGION=$(GCP_REGION) \
+		sh scripts/deploy.sh
+
+.PHONY: cloud.check
+cloud.check: ## Check that you can deploy from this machine
+	@test -n "$(GCP_PROJECT)" || { echo "Set GCP_PROJECT at the top of the Makefile"; exit 1; }
+	@command -v gcloud >/dev/null 2>&1 || { echo "gcloud is not installed"; exit 1; }
+
+.PHONY: infra.init
+infra.init: cloud.check ## Turn on the cloud's APIs, create the state bucket and download the providers
+	gcloud services enable --project=$(GCP_PROJECT) \
+		artifactregistry.googleapis.com \
+		cloudresourcemanager.googleapis.com \
+		iam.googleapis.com \
+		iamcredentials.googleapis.com \
+		run.googleapis.com \
+		secretmanager.googleapis.com{{ if .HasDatabaseService }} \
+		sqladmin.googleapis.com{{ end }}
+	gcloud storage buckets describe gs://$(STATE_BUCKET) --project=$(GCP_PROJECT) >/dev/null 2>&1 || \
+		gcloud storage buckets create gs://$(STATE_BUCKET) --project=$(GCP_PROJECT) --location=$(GCP_REGION) \
+			--uniform-bucket-level-access --public-access-prevention
+	gcloud storage buckets update gs://$(STATE_BUCKET) --versioning
+	$(USE_STATE)
+
+.PHONY: infra.fmt
+infra.fmt: ## Format the infrastructure code
+	$(INFRA) fmt -recursive
+
+.PHONY: infra.check
+infra.check: ## Check the infrastructure code
+	$(INFRA) fmt -check -recursive
+	$(INFRA) init -backend=false
+	$(INFRA) validate
+
+.PHONY: infra.plan
+infra.plan: cloud.check ## Show what would change in the infrastructure
+	$(USE_STATE)
+	$(INFRA) plan
+
+.PHONY: infra.apply
+infra.apply: cloud.check ## Change the infrastructure, after you confirm
+	$(USE_STATE)
+	$(INFRA) apply
+
+.PHONY: infra.destroy
+infra.destroy: cloud.check ## Delete the infrastructure, after you confirm
+	$(USE_STATE)
+	$(INFRA) destroy
 {{- end }}

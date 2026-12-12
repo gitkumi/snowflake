@@ -1,43 +1,58 @@
 package storage
 
 import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"slices"
 	"strings"
+	"unicode/utf8"
+
+	"{{ .Module }}/internal/html"
 
 	"github.com/gin-gonic/gin"
 )
 
+// previewMax is the most of an object that its page shows.
+const previewMax = 4096
+
 func handleList(store *DevStorage) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		objects := store.ListObjects("")
-		c.Status(http.StatusOK)
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		if err := storageList(objects).Render(c.Request.Context(), c.Writer); err != nil {
-			c.String(http.StatusInternalServerError, "failed to render storage")
+		objects, err := store.ListObjects("")
+		if err != nil {
+			store.logger.Error("failed to list objects", "error", err)
+			c.String(http.StatusInternalServerError, "failed to list objects")
+			return
 		}
+		slices.SortStableFunc(objects, func(a, b StoredObject) int { return b.CreatedAt.Compare(a.CreatedAt) })
+		html.Render(c, http.StatusOK, storageList(objects))
 	}
 }
 
 func handleShow(store *DevStorage) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		key := strings.TrimSpace(c.Query("key"))
+		key := c.Query("key")
 		if key == "" {
 			c.String(http.StatusBadRequest, "key is required")
 			return
 		}
 
-		object, ok := store.GetObject(key)
-		if !ok {
+		info, preview, err := store.preview(key)
+		if errors.Is(err, ErrNotFound) {
 			c.String(http.StatusNotFound, "object not found")
 			return
 		}
-
-		c.Status(http.StatusOK)
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		if err := storageShow(object).Render(c.Request.Context(), c.Writer); err != nil {
-			c.String(http.StatusInternalServerError, "failed to render object")
+		if err != nil {
+			store.logger.Error("failed to read object", "key", key, "error", err)
+			c.String(http.StatusInternalServerError, "failed to read object")
+			return
 		}
+
+		html.Render(c, http.StatusOK, storageShow(info, preview))
 	}
 }
 
@@ -66,7 +81,8 @@ func handleUpload(store *DevStorage) gin.HandlerFunc {
 		}
 		defer file.Close()
 
-		if _, err := store.Upload(c.Request.Context(), key, file); err != nil {
+		if err := store.Upload(c.Request.Context(), key, file); err != nil {
+			store.logger.Error("failed to store object", "key", key, "error", err)
 			c.String(http.StatusInternalServerError, "failed to store object")
 			return
 		}
@@ -77,14 +93,15 @@ func handleUpload(store *DevStorage) gin.HandlerFunc {
 
 func handleDelete(store *DevStorage) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		key := strings.TrimSpace(c.PostForm("key"))
+		key := c.PostForm("key")
 		if key == "" {
 			c.String(http.StatusBadRequest, "key is required")
 			return
 		}
 
 		if err := store.Delete(c.Request.Context(), key); err != nil {
-			c.String(http.StatusNotFound, "object not found")
+			store.logger.Error("failed to delete object", "key", key, "error", err)
+			c.String(http.StatusInternalServerError, "failed to delete object")
 			return
 		}
 
@@ -94,7 +111,91 @@ func handleDelete(store *DevStorage) gin.HandlerFunc {
 
 func handleClear(store *DevStorage) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		store.Clear()
+		if err := store.Clear(); err != nil {
+			store.logger.Error("failed to clear storage", "error", err)
+			c.String(http.StatusInternalServerError, "failed to clear storage")
+			return
+		}
 		c.Redirect(http.StatusSeeOther, "/dev/storage")
+	}
+}
+
+// Clear removes every object.
+func (s *DevStorage) Clear() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return os.RemoveAll(s.dir)
+}
+
+// preview describes an object and returns the start of its content as text.
+// Images get no text, since their page shows the image.
+func (s *DevStorage) preview(key string) (StoredObject, string, error) {
+	info, file, err := s.open(key)
+	if err != nil {
+		return StoredObject{}, "", err
+	}
+	defer file.Close()
+
+	if isImage(info) {
+		return info, "", nil
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, previewMax))
+	if err != nil {
+		return StoredObject{}, "", err
+	}
+	return info, formatPreview(data, info.Size), nil
+}
+
+func isImage(object StoredObject) bool {
+	return strings.HasPrefix(object.ContentType, "image/")
+}
+
+func fileURL(key string) string {
+	return "/dev/storage/file?key=" + url.QueryEscape(key)
+}
+
+func formatPreview(data []byte, size int64) string {
+	if len(data) == 0 {
+		return "(empty)"
+	}
+
+	more := size - int64(len(data))
+	text := data
+	if more > 0 {
+		text = trimPartialRune(data)
+	}
+	preview := hex.Dump(data)
+	if utf8.Valid(text) {
+		preview = string(text)
+	}
+	if more > 0 {
+		preview += fmt.Sprintf("\n\n[%d more bytes]", more)
+	}
+	return preview
+}
+
+// trimPartialRune drops a character that the end of the preview cut in two.
+func trimPartialRune(data []byte) []byte {
+	for i := 1; i < utf8.UTFMax && i <= len(data); i++ {
+		if tail := data[len(data)-i:]; utf8.RuneStart(tail[0]) {
+			if !utf8.FullRune(tail) {
+				return data[:len(data)-i]
+			}
+			break
+		}
+	}
+	return data
+}
+
+func formatObjectSize(size int64) string {
+	switch {
+	case size < 1024:
+		return fmt.Sprintf("%dB", size)
+	case size < 1024*1024:
+		return fmt.Sprintf("%.1fKB", float64(size)/1024)
+	default:
+		return fmt.Sprintf("%.1fMB", float64(size)/(1024*1024))
 	}
 }

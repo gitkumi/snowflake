@@ -5,11 +5,6 @@ import (
 	"database/sql"
 {{- end }}
 	"net/http"
-{{- if eq .KeyValueStore "redis" }}
-	"github.com/redis/go-redis/v9"
-{{- else if eq .KeyValueStore "valkey" }}
-	"github.com/valkey-io/valkey-go"
-{{- end }}
 
 	"github.com/gin-gonic/gin"
 )
@@ -17,11 +12,6 @@ import (
 type HealthDependencies struct {
 {{- if ne .Database.String "none" }}
 	DB *sql.DB
-{{- end }}
-{{- if eq .KeyValueStore "redis" }}
-	Redis *redis.Client
-{{- else if eq .KeyValueStore "valkey" }}
-	Valkey valkey.Client
 {{- end }}
 }
 
@@ -38,22 +28,6 @@ func HandleHealth(deps HealthDependencies) gin.HandlerFunc {
 			status = http.StatusServiceUnavailable
 		} else {
 			response["db"] = "ok"
-		}
-{{- end }}
-
-{{- if eq .KeyValueStore "redis" }}
-		if err := deps.Redis.Ping(c.Request.Context()).Err(); err != nil {
-			response["redis"] = "error"
-			status = http.StatusServiceUnavailable
-		} else {
-			response["redis"] = "ok"
-		}
-{{- else if eq .KeyValueStore "valkey" }}
-		if err := deps.Valkey.Do(c.Request.Context(), deps.Valkey.B().Ping().Build()).Error(); err != nil {
-			response["valkey"] = "error"
-			status = http.StatusServiceUnavailable
-		} else {
-			response["valkey"] = "ok"
 		}
 {{- end }}
 

@@ -20,6 +20,11 @@ run:
 test:
 	gotestsum -f testname
 
+# Pass flags for `snowflake run`: make smoke FLAGS="-d sqlite3 --templ"
+.PHONY: smoke
+smoke:
+	./scripts/smoke.sh $(FLAGS)
+
 .PHONY: test.coverage
 test.coverage:
 	gotestsum --format testname -- -coverprofile=coverage.out ./...

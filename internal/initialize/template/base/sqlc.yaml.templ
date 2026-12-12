@@ -1,3 +1,48 @@
+{{- /* An override for each Go type. Give it the name of a column type. */ -}}
+{{- define "string" }}
+        - db_type: "{{ . }}"
+          nullable: true
+          go_type:
+            type: "string"
+            pointer: true
+{{- end }}
+{{- define "uuid" }}
+        - db_type: "{{ . }}"
+          nullable: true
+          go_type:
+            import: "github.com/google/uuid"
+            type: "UUID"
+            pointer: true
+{{- end }}
+{{- define "bool" }}
+        - db_type: "{{ . }}"
+          nullable: true
+          go_type:
+            type: "bool"
+            pointer: true
+{{- end }}
+{{- define "int64" }}
+        - db_type: "{{ . }}"
+          nullable: true
+          go_type:
+            type: "int64"
+            pointer: true
+{{- end }}
+{{- define "float64" }}
+        - db_type: "{{ . }}"
+          nullable: true
+          go_type:
+            type: "float64"
+            pointer: true
+{{- end }}
+{{- define "time" }}
+        - db_type: "{{ . }}"
+          nullable: true
+          go_type:
+            import: "time"
+            type: "Time"
+            pointer: true
+{{- end -}}
 version: "2"
 sql:
 - engine: "{{.Database.SQLCEngine }}"
@@ -14,99 +59,51 @@ sql:
       emit_json_tags: true
       overrides:
 {{- if eq .Database.SQLCEngine "postgresql" }}
-        - db_type: "text"
-          nullable: true
-          go_type:
-            type: "string"
-            pointer: true
-        - db_type: "pg_catalog.bool"
-          nullable: true
-          go_type:
-            type: "bool"
-            pointer: true
-        - db_type: "pg_catalog.int4"
-          nullable: true
-          go_type:
-            type: "int64"
-            pointer: true
-        - db_type: "pg_catalog.int8"
-          nullable: true
-          go_type:
-            type: "int64"
-            pointer: true
-        - db_type: "pg_catalog.float8"
-          nullable: true
-          go_type:
-            type: "float64"
-            pointer: true
-        - db_type: "pg_catalog.timestamp"
-          nullable: true
-          go_type:
-            type: "Time"
-            import: "time"
-            pointer: true
+        {{- template "string" "text" }}
+        {{- template "string" "pg_catalog.varchar" }}
+        {{- template "string" "pg_catalog.bpchar" }}
+        {{- template "string" "pg_catalog.numeric" }}
+        {{- template "uuid" "uuid" }}
+        {{- template "bool" "bool" }}
+        {{- template "bool" "pg_catalog.bool" }}
+        {{- template "int64" "int2" }}
+        {{- template "int64" "pg_catalog.int2" }}
+        {{- template "int64" "int4" }}
+        {{- template "int64" "pg_catalog.int4" }}
+        {{- template "int64" "int8" }}
+        {{- template "int64" "pg_catalog.int8" }}
+        {{- template "float64" "float4" }}
+        {{- template "float64" "pg_catalog.float4" }}
+        {{- template "float64" "float8" }}
+        {{- template "float64" "pg_catalog.float8" }}
+        {{- template "time" "date" }}
+        {{- template "time" "pg_catalog.timestamp" }}
+        {{- template "time" "timestamptz" }}
+        {{- template "time" "pg_catalog.timestamptz" }}
 {{- else if eq .Database.SQLCEngine "mysql" }}
-        - db_type: "varchar"
-          nullable: true
-          go_type:
-            type: "string"
-            pointer: true
-        - db_type: "text"
-          nullable: true
-          go_type:
-            type: "string"
-            pointer: true
-        - db_type: "tinyint"
-          nullable: true
-          go_type:
-            type: "bool"
-            pointer: true
-        - db_type: "bigint"
-          nullable: true
-          go_type:
-            type: "int64"
-            pointer: true
-        - db_type: "int"
-          nullable: true
-          go_type:
-            type: "int64"
-            pointer: true
-        - db_type: "float"
-          nullable: true
-          go_type:
-            type: "float64"
-            pointer: true
-        - db_type: "datetime"
-          nullable: true
-          go_type:
-            type: "Time"
-            import: "time"
-            pointer: true
+        {{- template "string" "char" }}
+        {{- template "string" "varchar" }}
+        {{- template "string" "text" }}
+        {{- template "string" "mediumtext" }}
+        {{- template "string" "longtext" }}
+        {{- template "string" "decimal" }}
+        {{- template "bool" "tinyint" }}
+        {{- template "int64" "smallint" }}
+        {{- template "int64" "int" }}
+        {{- template "int64" "bigint" }}
+        {{- template "float64" "float" }}
+        {{- template "float64" "double" }}
+        {{- template "time" "date" }}
+        {{- template "time" "datetime" }}
+        {{- template "time" "timestamp" }}
 {{- else if eq .Database.SQLCEngine "sqlite" }}
-        - db_type: "TEXT"
-          nullable: true
-          go_type:
-            type: "string"
-            pointer: true
-        - db_type: "BOOLEAN"
-          nullable: true
-          go_type:
-            type: "bool"
-            pointer: true
-        - db_type: "INTEGER"
-          nullable: true
-          go_type:
-            type: "int64"
-            pointer: true
-        - db_type: "REAL"
-          nullable: true
-          go_type:
-            type: "float64"
-            pointer: true
-        - db_type: "DATETIME"
-          nullable: true
-          go_type:
-            type: "Time"
-            import: "time"
-            pointer: true
+        {{- template "string" "TEXT" }}
+        {{- template "string" "VARCHAR" }}
+        {{- template "bool" "BOOLEAN" }}
+        {{- template "int64" "INTEGER" }}
+        {{- template "int64" "BIGINT" }}
+        {{- template "float64" "REAL" }}
+        {{- template "time" "DATE" }}
+        {{- template "time" "DATETIME" }}
+        {{- template "time" "TIMESTAMP" }}
 {{- end }}

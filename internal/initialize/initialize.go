@@ -7,6 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -18,19 +21,27 @@ type Config struct {
 	OutputDir string
 	Git       bool
 
-	Name             string
+	Name string
+	// Module is the Go module path. It defaults to Name.
+	Module           string
 	Database         Database
 	ContainerRuntime ContainerRuntime
 
-	SMTP          bool
-	Storage       bool
-	KeyValueStore KeyValueStore
-	JobProcessor  JobProcessor
-	Templ         bool
+	SMTP         bool
+	Storage      bool
+	JobProcessor JobProcessor
+	Cloud        Cloud
+	Templ        bool
 
 	DevDBDashboard      bool
 	DevMailboxDashboard bool
 	DevStorageDashboard bool
+	DevJobsDashboard    bool
+}
+
+// HasDashboard reports whether the project gets any dev dashboard.
+func (c *Config) HasDashboard() bool {
+	return c.DevDBDashboard || c.DevMailboxDashboard || c.DevStorageDashboard || c.DevJobsDashboard
 }
 
 // Generate creates the project files without running any external commands.
@@ -65,7 +76,7 @@ func Finalize(cfg *Config) error {
 		}
 	}
 
-	printSuccessMessage(project.Name, project.Database, project.HasKeyValueStore(), cfg.Quiet)
+	printSuccessMessage(project, outputPath, cfg.Quiet)
 
 	return nil
 }
@@ -160,14 +171,24 @@ func createFiles(project *Project, outputPath string, templateFiles fs.FS,
 			path:    strings.TrimSuffix(targetPath, ".templ"),
 			content: processedContent,
 		})
+		// A fresh clone copies .env.example to .env, so the two start the same.
+		if templateFileName == "/.env.templ" {
+			files = append(files, outputFile{
+				path:    filepath.Join(outputPath, ".env.example"),
+				content: processedContent,
+			})
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	// go.mod is created later by `go mod init`, which fails if it exists.
-	paths := []string{filepath.Join(outputPath, "go.mod")}
+	// These are created later by `go mod init`, which fails if they exist.
+	paths := []string{
+		filepath.Join(outputPath, "go.mod"),
+		filepath.Join(outputPath, toolModFile),
+	}
 	for _, file := range files {
 		paths = append(paths, file.path)
 	}
@@ -210,61 +231,88 @@ func checkNoExistingFiles(outputPath string, paths []string) error {
 	return nil
 }
 
+// The name becomes a folder, a container, a database and, by default, a Go
+// module, so it holds only the characters that all of them accept.
+var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// ValidateName reports why name cannot be a project's name.
+func ValidateName(name string) error {
+	if name == "" {
+		return errors.New("project name cannot be empty")
+	}
+	if !namePattern.MatchString(name) {
+		return fmt.Errorf("invalid project name %q: use only letters, digits, dots, hyphens and underscores, and start with a letter or digit", name)
+	}
+	return nil
+}
+
+var modulePattern = regexp.MustCompile(`^[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*$`)
+
+// ValidateModule reports why module cannot be a Go module path.
+func ValidateModule(module string) error {
+	if !modulePattern.MatchString(module) {
+		return fmt.Errorf("invalid Go module path %q: use a path such as github.com/you/acme", module)
+	}
+	return nil
+}
+
 func normalizeConfig(cfg *Config) error {
 	if cfg == nil {
 		return fmt.Errorf("config cannot be nil")
 	}
 
 	cfg.Name = strings.TrimSpace(cfg.Name)
-	if cfg.Name == "" {
-		return fmt.Errorf("project name cannot be empty")
+	if err := ValidateName(cfg.Name); err != nil {
+		return err
 	}
 
-	if cfg.Database == "" {
-		cfg.Database = DatabaseNone
+	cfg.Module = strings.TrimSpace(cfg.Module)
+	if cfg.Module == "" {
+		cfg.Module = cfg.Name
 	}
-	if cfg.KeyValueStore == "" {
-		cfg.KeyValueStore = KeyValueStoreNone
-	}
-	if cfg.JobProcessor == "" {
-		cfg.JobProcessor = JobProcessorNone
-	}
-	if cfg.ContainerRuntime == "" {
-		cfg.ContainerRuntime = ContainerRuntimePodman
+	if err := ValidateModule(cfg.Module); err != nil {
+		return err
 	}
 
-	// Job processing is currently only supported on Postgres.
-	if cfg.Database != DatabasePostgres {
-		cfg.JobProcessor = JobProcessorNone
+	var err error
+	if cfg.Database, err = ParseDatabase(string(cfg.Database)); err != nil {
+		return err
+	}
+	if cfg.JobProcessor, err = ParseJobProcessor(string(cfg.JobProcessor)); err != nil {
+		return err
+	}
+	if cfg.Cloud, err = ParseCloud(string(cfg.Cloud)); err != nil {
+		return err
+	}
+	if cfg.ContainerRuntime, err = ParseContainerRuntime(string(cfg.ContainerRuntime)); err != nil {
+		return err
 	}
 
-	// Dashboards are only valid when their parent feature is enabled.
-	if cfg.Database == DatabaseNone {
-		cfg.DevDBDashboard = false
+	if cfg.JobProcessor != JobProcessorNone && cfg.Database != DatabasePostgres {
+		return fmt.Errorf("jobs need the postgres database, not %s", cfg.Database)
 	}
-	if !cfg.SMTP {
-		cfg.DevMailboxDashboard = false
+	if cfg.DevDBDashboard && cfg.Database == DatabaseNone {
+		return errors.New("the database dashboard needs a database")
 	}
-	if !cfg.Storage {
-		cfg.DevStorageDashboard = false
+	if cfg.DevMailboxDashboard && !cfg.SMTP {
+		return errors.New("the mailbox dashboard needs SMTP")
+	}
+	if cfg.DevStorageDashboard && !cfg.Storage {
+		return errors.New("the storage dashboard needs storage")
+	}
+	if cfg.DevJobsDashboard && cfg.JobProcessor == JobProcessorNone {
+		return errors.New("the jobs dashboard needs a job processor")
+	}
+
+	if cfg.Cloud != CloudNone {
+		if databases := cfg.Cloud.Databases(); !slices.Contains(databases, cfg.Database) {
+			return fmt.Errorf("the %s cloud cannot run %s. Must be one of: %v", cfg.Cloud, cfg.Database, databases)
+		}
 	}
 
 	// Dev dashboards require Templ for their UIs.
-	if cfg.DevDBDashboard || cfg.DevMailboxDashboard || cfg.DevStorageDashboard {
+	if cfg.HasDashboard() {
 		cfg.Templ = true
-	}
-
-	if !cfg.Database.IsValid() {
-		return fmt.Errorf("invalid database type: %s. Must be one of: %v", cfg.Database, AllDatabases)
-	}
-	if !cfg.KeyValueStore.IsValid() {
-		return fmt.Errorf("invalid key-value store: %s. Must be one of: %v", cfg.KeyValueStore, AllKeyValueStores)
-	}
-	if !cfg.JobProcessor.IsValid() {
-		return fmt.Errorf("invalid job processor: %s. Must be one of: %v", cfg.JobProcessor, AllJobProcessors)
-	}
-	if !cfg.ContainerRuntime.IsValid() {
-		return fmt.Errorf("invalid container runtime: %s. Must be one of: %v", cfg.ContainerRuntime, AllContainerRuntimes)
 	}
 
 	if strings.TrimSpace(cfg.OutputDir) == "" {
@@ -288,7 +336,21 @@ func normalizeConfig(cfg *Config) error {
 	return nil
 }
 
-func printSuccessMessage(projectName string, database Database, hasKeyValueStore bool, quiet bool) {
+// displayPath returns the shortest path that leads from the current directory to
+// path: relative when path is below it, absolute otherwise.
+func displayPath(path string) string {
+	if cwd, err := os.Getwd(); err == nil {
+		if rel, err := filepath.Rel(cwd, path); err == nil && filepath.IsLocal(rel) {
+			path = rel
+		}
+	}
+	if strings.ContainsAny(path, " \t") {
+		return strconv.Quote(path)
+	}
+	return path
+}
+
+func printSuccessMessage(project *Project, outputPath string, quiet bool) {
 	if quiet {
 		return
 	}
@@ -298,15 +360,11 @@ func printSuccessMessage(projectName string, database Database, hasKeyValueStore
 
 Run your new project:
 
-  $ cd %s`, projectName, projectName)
+  $ cd %s`, project.Name, displayPath(outputPath))
 
-	if database == DatabasePostgres || database == DatabaseMySQL || database == DatabaseMariaDB || hasKeyValueStore {
+	if project.HasDevEnv() || project.HasDatabase() {
 		successMessage += `
-  $ make devenv.up # Start the dev environment`
-	}
-	if database != DatabaseNone {
-		successMessage += `
-  $ make db.up     # Run database migrations`
+  $ make setup # Get the project ready to run`
 	}
 	successMessage += `
   $ make dev`
