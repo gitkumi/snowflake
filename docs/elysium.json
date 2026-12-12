@@ -1,0 +1,34 @@
+{
+  "name": "Snowflake",
+  "icon": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>❄️</text></svg>",
+  "sections": [
+    {
+      "title": "Start",
+      "pages": ["", "docs/install", "docs/first-app"]
+    },
+    {
+      "title": "Create",
+      "pages": ["docs/new", "docs/layout", "docs/resources"]
+    },
+    {
+      "title": "Features",
+      "pages": [
+        "docs/database",
+        "docs/jobs",
+        "docs/key-value",
+        "docs/email",
+        "docs/storage",
+        "docs/html",
+        "docs/dashboards"
+      ]
+    },
+    {
+      "title": "Ship",
+      "pages": ["docs/deploy"]
+    },
+    {
+      "title": "Reference",
+      "pages": ["docs/cli", "docs/make", "docs/env", "docs/errors"]
+    }
+  ]
+}

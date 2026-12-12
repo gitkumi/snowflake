@@ -29,6 +29,10 @@ test.coverage:
 build:
 	go build -o bin/main ./main.go
 
+.PHONY: docs
+docs:
+	npx @memomori-app/elysium build docs -o site
+
 .PHONY: build-all
 build-all:
 	@mkdir -p dist

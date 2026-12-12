@@ -26,6 +26,15 @@ snowflake new
 snowflake run acme -d postgres
 ```
 
+## Docs
+
+The docs live in [`docs/`](docs/index.md). [Elysium](https://elysium.memomori.app)
+builds them into `site/`:
+
+```sh
+make docs
+```
+
 ## Stack
 
 Snowflake is built with these packages. Make sure to check their documentation.

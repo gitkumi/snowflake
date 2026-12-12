@@ -2,3 +2,4 @@ template/devproject
 bin
 dist
 coverage.*
+site
