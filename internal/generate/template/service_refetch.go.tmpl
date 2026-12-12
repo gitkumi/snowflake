@@ -1,8 +1,12 @@
 package service
 
 import (
-	"{{.ModuleName}}/cmd/app/repo"
 	"context"
+{{- if and .HasTimestamp (not (hasParamsStruct .Fields))}}
+	"time"
+{{- end}}
+
+	"{{.ModuleName}}/cmd/app/repo"
 )
 
 type {{.NameTitle}}Service struct {
@@ -30,8 +34,8 @@ func (s *{{.NameTitle}}Service) Create{{.NameTitle}}(ctx context.Context, arg re
 }
 {{- else if .Fields}}
 
-func (s *{{.NameTitle}}Service) Create{{.NameTitle}}(ctx context.Context, {{(index .Fields 0).Name}} {{(index .Fields 0).GoType}}) (repo.{{.NameTitle}}, error) {
-	result, err := s.Query.Create{{.NameTitle}}(ctx, {{(index .Fields 0).Name}})
+func (s *{{.NameTitle}}Service) Create{{.NameTitle}}(ctx context.Context, arg {{(index .Fields 0).GoType}}) (repo.{{.NameTitle}}, error) {
+	result, err := s.Query.Create{{.NameTitle}}(ctx, arg)
 	if err != nil {
 		return repo.{{.NameTitle}}{}, err
 	}

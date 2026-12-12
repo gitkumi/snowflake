@@ -2,13 +2,17 @@ package generate
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"go/format"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"text/template"
+	"time"
 
 	generatetemplate "github.com/gitkumi/snowflake/internal/generate/template"
 )
@@ -82,15 +86,12 @@ func RunMigration(input GenerateInput) error {
 		return err
 	}
 
-	migrationsDir := filepath.Join(input.ProjectDir, "cmd", "app", "sql", "migrations")
-	migNum := MigrationNumber()
-	_, err = renderTargets(ctx.templates, ctx.resource, []generatedTarget{
-		{
-			templateName: migrationTemplateName(ctx.config.Database),
-			outputPath:   MigrationFilePath(migrationsDir, migNum, ctx.resource.PluralName),
-		},
-	}, input.ProjectDir, input.Quiet)
-	return err
+	migration, err := migrationTarget(ctx, input.ProjectDir)
+	if err != nil {
+		return err
+	}
+
+	return renderTargets(ctx.templates, ctx.resource, []generatedTarget{migration}, input.ProjectDir, input.Quiet)
 }
 
 func Run(input GenerateInput) error {
@@ -99,13 +100,13 @@ func Run(input GenerateInput) error {
 		return err
 	}
 
-	migrationsDir := filepath.Join(input.ProjectDir, "cmd", "app", "sql", "migrations")
-	migNum := MigrationNumber()
-	files := []generatedTarget{
-		{
-			templateName: migrationTemplateName(ctx.config.Database),
-			outputPath:   MigrationFilePath(migrationsDir, migNum, ctx.resource.PluralName),
-		},
+	migration, err := migrationTarget(ctx, input.ProjectDir)
+	if err != nil {
+		return err
+	}
+
+	targets := []generatedTarget{
+		migration,
 		{
 			templateName: queriesTemplateName(ctx.config.Database),
 			outputPath:   filepath.Join(input.ProjectDir, "cmd", "app", "sql", "queries", ctx.resource.PluralName+".sql"),
@@ -120,20 +121,17 @@ func Run(input GenerateInput) error {
 		},
 	}
 
-	goFiles, err := renderTargets(ctx.templates, ctx.resource, files, input.ProjectDir, input.Quiet)
-	if err != nil {
+	if err := renderTargets(ctx.templates, ctx.resource, targets, input.ProjectDir, input.Quiet); err != nil {
 		return err
 	}
 
 	if err := runGenCommand("sqlc", []string{"generate", "-f", "sqlc.yaml"}, input.ProjectDir, input.Quiet); err != nil {
-		if !input.Quiet {
-			fmt.Println("  warning: sqlc generate failed. Run it manually: sqlc generate -f sqlc.yaml")
+		// The generated files are complete without sqlc, so a missing binary is
+		// not a failure.
+		if !errors.Is(err, exec.ErrNotFound) {
+			return fmt.Errorf("files were generated, but sqlc generate failed: %w", err)
 		}
-	}
-
-	if len(goFiles) > 0 {
-		args := append([]string{"-w", "-s"}, uniquePaths(goFiles)...)
-		_ = runGenCommand("gofmt", args, input.ProjectDir, true)
+		fmt.Fprintln(os.Stderr, "  warning: sqlc is not installed. Install it, then run: sqlc generate -f sqlc.yaml")
 	}
 
 	if !input.Quiet {
@@ -143,14 +141,36 @@ func Run(input GenerateInput) error {
 	return nil
 }
 
+func migrationTarget(ctx *generationContext, projectDir string) (generatedTarget, error) {
+	migrationsDir := filepath.Join(projectDir, "cmd", "app", "sql", "migrations")
+	path, err := nextMigrationPath(migrationsDir, ctx.resource.PluralName, time.Now())
+	if err != nil {
+		return generatedTarget{}, err
+	}
+
+	return generatedTarget{
+		templateName: migrationTemplateName(ctx.config.Database),
+		outputPath:   path,
+	}, nil
+}
+
 func prepareGeneration(input GenerateInput) (*generationContext, error) {
 	cfg, err := LoadConfig(input.ProjectDir)
 	if err != nil {
 		return nil, err
 	}
 
+	if err := validateResourceName(input.Name); err != nil {
+		return nil, err
+	}
+
 	fields, err := ParseFields(input.RawFields, cfg.Database)
 	if err != nil {
+		return nil, err
+	}
+
+	resource := NewResource(input.Name, input.Plural, fields, cfg)
+	if err := validateTableName(resource.PluralName, cfg.Database); err != nil {
 		return nil, err
 	}
 
@@ -161,7 +181,7 @@ func prepareGeneration(input GenerateInput) (*generationContext, error) {
 
 	return &generationContext{
 		config:    cfg,
-		resource:  NewResource(input.Name, input.Plural, fields, cfg),
+		resource:  resource,
 		templates: templates,
 	}, nil
 }
@@ -174,44 +194,63 @@ func parseTemplates() (*template.Template, error) {
 	return tmpl, nil
 }
 
-func renderTargets(tmpl *template.Template, data any, targets []generatedTarget, projectDir string, quiet bool) ([]string, error) {
-	var (
-		buf     bytes.Buffer
-		goFiles []string
-	)
-
-	for _, target := range targets {
-		if err := renderTarget(tmpl, data, target, projectDir, quiet, &buf); err != nil {
-			return nil, err
+// renderTargets renders every target before writing any of them, so a failure
+// does not leave a partially generated resource. Existing files are never
+// overwritten.
+func renderTargets(tmpl *template.Template, data any, targets []generatedTarget, projectDir string, quiet bool) error {
+	contents := make([][]byte, len(targets))
+	for i, target := range targets {
+		if _, err := os.Lstat(target.outputPath); err == nil {
+			return fmt.Errorf("%s already exists", relativePath(projectDir, target.outputPath))
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("failed to check %s: %w", target.outputPath, err)
 		}
-		if strings.HasSuffix(target.outputPath, ".go") {
-			goFiles = append(goFiles, target.outputPath)
+
+		content, err := renderTarget(tmpl, data, target)
+		if err != nil {
+			return err
 		}
+		contents[i] = content
 	}
 
-	return goFiles, nil
-}
-
-func renderTarget(tmpl *template.Template, data any, target generatedTarget, projectDir string, quiet bool, buf *bytes.Buffer) error {
-	buf.Reset()
-	if err := tmpl.ExecuteTemplate(buf, target.templateName, data); err != nil {
-		return fmt.Errorf("failed to execute template %s: %w", target.templateName, err)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(target.outputPath), 0777); err != nil {
-		return fmt.Errorf("failed to create directory: %w", err)
-	}
-
-	if err := os.WriteFile(target.outputPath, buf.Bytes(), 0666); err != nil {
-		return fmt.Errorf("failed to write %s: %w", target.outputPath, err)
-	}
-
-	if !quiet {
-		rel, _ := filepath.Rel(projectDir, target.outputPath)
-		fmt.Printf("  created %s\n", rel)
+	for i, target := range targets {
+		if err := os.MkdirAll(filepath.Dir(target.outputPath), 0777); err != nil {
+			return fmt.Errorf("failed to create directory: %w", err)
+		}
+		if err := os.WriteFile(target.outputPath, contents[i], 0666); err != nil {
+			return fmt.Errorf("failed to write %s: %w", target.outputPath, err)
+		}
+		if !quiet {
+			fmt.Printf("  created %s\n", relativePath(projectDir, target.outputPath))
+		}
 	}
 
 	return nil
+}
+
+func renderTarget(tmpl *template.Template, data any, target generatedTarget) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, target.templateName, data); err != nil {
+		return nil, fmt.Errorf("failed to execute template %s: %w", target.templateName, err)
+	}
+
+	if filepath.Ext(target.outputPath) != ".go" {
+		return buf.Bytes(), nil
+	}
+
+	formatted, err := format.Source(buf.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("failed to format %s: %w", filepath.Base(target.outputPath), err)
+	}
+	return formatted, nil
+}
+
+func relativePath(projectDir string, path string) string {
+	rel, err := filepath.Rel(projectDir, path)
+	if err != nil {
+		return path
+	}
+	return rel
 }
 
 func migrationTemplateName(database string) string {
@@ -247,7 +286,7 @@ func serviceTemplateName(database string) string {
 
 func runGenCommand(name string, args []string, dir string, quiet bool) error {
 	if _, err := exec.LookPath(name); err != nil {
-		return fmt.Errorf("%s is not installed or not found in PATH", name)
+		return fmt.Errorf("%s is not installed or not found in PATH: %w", name, err)
 	}
 
 	cmd := exec.Command(name, args...)
@@ -282,7 +321,7 @@ func routeInstructions(projectDir string, cfg *ProjectConfig, resource *Resource
 }
 
 func buildRouteInstructions(content string, cfg *ProjectConfig, resource *Resource) string {
-	queriesLine := "queries := repo.New(db)"
+	queriesLine := "queries := repo.New(s.db)"
 	serviceLine := fmt.Sprintf("%sService := service.New%sService(queries)", resource.Name, resource.NameTitle)
 	registerLine := fmt.Sprintf("handlers.Register%sRoutes(api, %sService)", resource.NameTitle, resource.Name)
 
@@ -337,17 +376,4 @@ func indentLines(lines []string) string {
 		indented[i] = "    " + line
 	}
 	return strings.Join(indented, "\n")
-}
-
-func uniquePaths(paths []string) []string {
-	seen := make(map[string]struct{}, len(paths))
-	result := make([]string, 0, len(paths))
-	for _, path := range paths {
-		if _, ok := seen[path]; ok {
-			continue
-		}
-		seen[path] = struct{}{}
-		result = append(result, path)
-	}
-	return result
 }

@@ -2,6 +2,7 @@ package initialize
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -122,6 +123,12 @@ func createFiles(project *Project, outputPath string, templateFiles fs.FS,
 		fmt.Println("Generating files...")
 	}
 
+	type outputFile struct {
+		path    string
+		content []byte
+	}
+	var files []outputFile
+
 	err := fs.WalkDir(templateFiles, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -149,16 +156,58 @@ func createFiles(project *Project, outputPath string, templateFiles fs.FS,
 			return err
 		}
 
-		filePath := strings.TrimSuffix(targetPath, ".templ")
-		targetDir := filepath.Dir(filePath)
-		if err := os.MkdirAll(targetDir, 0777); err != nil {
-			return fmt.Errorf("failed to create directory %s: %v", targetDir, err)
-		}
-
-		return os.WriteFile(filePath, processedContent, 0666)
+		files = append(files, outputFile{
+			path:    strings.TrimSuffix(targetPath, ".templ"),
+			content: processedContent,
+		})
+		return nil
 	})
+	if err != nil {
+		return err
+	}
 
-	return err
+	// go.mod is created later by `go mod init`, which fails if it exists.
+	paths := []string{filepath.Join(outputPath, "go.mod")}
+	for _, file := range files {
+		paths = append(paths, file.path)
+	}
+	if err := checkNoExistingFiles(outputPath, paths); err != nil {
+		return err
+	}
+
+	for _, file := range files {
+		targetDir := filepath.Dir(file.path)
+		if err := os.MkdirAll(targetDir, 0777); err != nil {
+			return fmt.Errorf("failed to create directory %s: %w", targetDir, err)
+		}
+		if err := os.WriteFile(file.path, file.content, 0666); err != nil {
+			return fmt.Errorf("failed to write %s: %w", file.path, err)
+		}
+	}
+
+	return nil
+}
+
+// checkNoExistingFiles fails when generating would overwrite any of paths.
+// Unrelated files, such as the .git directory of a fresh clone, are fine.
+func checkNoExistingFiles(outputPath string, paths []string) error {
+	var existing []string
+	for _, path := range paths {
+		if _, err := os.Lstat(path); err == nil {
+			rel, err := filepath.Rel(outputPath, path)
+			if err != nil {
+				rel = path
+			}
+			existing = append(existing, rel)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("failed to check %s: %w", path, err)
+		}
+	}
+
+	if len(existing) > 0 {
+		return fmt.Errorf("%s already contains files that would be overwritten: %s", outputPath, strings.Join(existing, ", "))
+	}
+	return nil
 }
 
 func normalizeConfig(cfg *Config) error {

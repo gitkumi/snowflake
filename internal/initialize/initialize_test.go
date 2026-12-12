@@ -675,6 +675,49 @@ func TestGenerateDatabaseScaffoldInternalImportsResolve(t *testing.T) {
 	}
 }
 
+func TestGenerateKeepsExistingFiles(t *testing.T) {
+	for _, name := range []string{"README.md", "go.mod"} {
+		t.Run(name, func(t *testing.T) {
+			outputDir := t.TempDir()
+			projectDir := filepath.Join(outputDir, "acme")
+			if err := os.MkdirAll(projectDir, 0777); err != nil {
+				t.Fatal(err)
+			}
+			existing := filepath.Join(projectDir, name)
+			if err := os.WriteFile(existing, []byte("mine"), 0666); err != nil {
+				t.Fatal(err)
+			}
+
+			err := initialize.Generate(&initialize.Config{Quiet: true, Name: "acme", OutputDir: outputDir})
+			if err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("expected an error naming %s, got %v", name, err)
+			}
+			if got := mustReadFile(t, existing); got != "mine" {
+				t.Errorf("%s was overwritten: %q", name, got)
+			}
+
+			entries, err := os.ReadDir(projectDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 {
+				t.Errorf("expected no new files, got %d entries", len(entries))
+			}
+		})
+	}
+}
+
+func TestGenerateIntoDirectoryWithUnrelatedFiles(t *testing.T) {
+	outputDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outputDir, "acme", ".git"), 0777); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := initialize.Generate(&initialize.Config{Quiet: true, Name: "acme", OutputDir: outputDir}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func FuzzGenerate(f *testing.F) {
 	f.Add(
 		true, true,

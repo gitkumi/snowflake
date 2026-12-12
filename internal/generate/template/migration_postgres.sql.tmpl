@@ -2,12 +2,8 @@
 -- +goose StatementBegin
 CREATE TABLE {{.PluralName}} (
   id BIGSERIAL PRIMARY KEY,
-{{- range $i, $f := .Fields}}
-{{- if eq $i 0}}
-  {{$f.Name}} {{$f.SQLType}} NOT NULL,
-{{- else}}
-  {{$f.Name}} {{$f.SQLType}},
-{{- end}}
+{{- range .Fields}}
+  {{.Name}} {{.SQLType}}{{if .Required}} NOT NULL{{end}},
 {{- end}}
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP

@@ -3,6 +3,19 @@ package generate
 type TypeInfo struct {
 	SQLTypes map[string]string
 	GoType   string
+	// RequiredGoTypes holds, per database, the type sqlc uses for a NOT NULL
+	// column when it differs from GoType. The overrides in the project's
+	// sqlc.yaml only apply to nullable columns.
+	RequiredGoTypes map[string]string
+}
+
+func (t TypeInfo) goType(database string, required bool) string {
+	if required {
+		if goType, ok := t.RequiredGoTypes[database]; ok {
+			return goType
+		}
+	}
+	return t.GoType
 }
 
 var typeMapping = map[string]TypeInfo{
@@ -32,6 +45,11 @@ var typeMapping = map[string]TypeInfo{
 			"sqlite3":  "INTEGER",
 		},
 		GoType: "int64",
+		RequiredGoTypes: map[string]string{
+			"postgres": "int32",
+			"mysql":    "int32",
+			"mariadb":  "int32",
+		},
 	},
 	"bigint": {
 		SQLTypes: map[string]string{

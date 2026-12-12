@@ -4,7 +4,9 @@ import (
 {{- if or (ne .Database.String "none") .Storage }}
 	"context"
 {{- end }}
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 
@@ -38,7 +40,8 @@ func main() {
 }
 
 func run() error {
-	if err := godotenv.Load(".env"); err != nil {
+	// The file is optional: deployments usually set the environment directly.
+	if err := godotenv.Load(".env"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("load .env: %w", err)
 	}
 	vars := env.Load()

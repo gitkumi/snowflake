@@ -3,6 +3,7 @@ package generate
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -177,6 +178,59 @@ func TestGenerateResourceNoGoMod(t *testing.T) {
 	}
 }
 
+func TestGenerateResourceKeepsExistingFiles(t *testing.T) {
+	projectDir := t.TempDir()
+	setupProjectDir(t, projectDir, "postgres")
+
+	handler := filepath.Join(projectDir, "cmd", "app", "handlers", "post_handler.go")
+	writeTestFile(t, handler, "package handlers // edited")
+
+	err := Run(GenerateInput{
+		Name:       "post",
+		Plural:     "posts",
+		RawFields:  []string{"title:string"},
+		ProjectDir: projectDir,
+		Quiet:      true,
+	})
+	if err == nil {
+		t.Fatal("expected an error when the handler already exists")
+	}
+
+	content, err := os.ReadFile(handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "package handlers // edited" {
+		t.Errorf("existing handler was overwritten:\n%s", content)
+	}
+
+	// Nothing else may be written either.
+	for _, dir := range []string{"migrations", "queries"} {
+		entries, err := os.ReadDir(filepath.Join(projectDir, "cmd", "app", "sql", dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) > 0 {
+			t.Errorf("unexpected file in %s: %s", dir, entries[0].Name())
+		}
+	}
+}
+
+func TestGenerateResourceReportsSqlcFailure(t *testing.T) {
+	if _, err := exec.LookPath("sqlc"); err != nil {
+		t.Skip("sqlc is not installed")
+	}
+
+	projectDir := t.TempDir()
+	setupProjectDir(t, projectDir, "postgres")
+	writeTestFile(t, filepath.Join(projectDir, "cmd", "app", "sql", "queries", "broken.sql"),
+		"-- name: Broken :many\nSELECT * FROM missing_table;\n")
+
+	if err := Run(GenerateInput{Name: "post", Plural: "posts", ProjectDir: projectDir, Quiet: true}); err == nil {
+		t.Fatal("expected an error when sqlc generate fails")
+	}
+}
+
 func TestRouteInstructions(t *testing.T) {
 	projectDir := t.TempDir()
 	setupProjectDir(t, projectDir, "postgres")
@@ -194,7 +248,7 @@ func TestRouteInstructions(t *testing.T) {
 		`"acme/cmd/app/handlers"`,
 		`"acme/cmd/app/repo"`,
 		`"acme/cmd/app/service"`,
-		`queries := repo.New(db)`,
+		`queries := repo.New(s.db)`,
 		`postService := service.NewPostService(queries)`,
 		`handlers.RegisterPostRoutes(api, postService)`,
 	} {

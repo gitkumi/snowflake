@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"net/http"
 	"strconv"
+{{- if .HasTimestamp}}
+	"time"
+{{- end}}
 
 	"{{.ModuleName}}/cmd/app/repo"
 	"{{.ModuleName}}/cmd/app/service"
@@ -11,6 +14,16 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+{{- if .Fields}}
+
+// {{.Name}}Input is the request body for creating and updating a {{.Name}}.
+// Fields are pointers so that a missing value can be told apart from a zero one.
+type {{.Name}}Input struct {
+{{- range .Fields}}
+	{{.NameTitle}} *{{.GoType}} `json:"{{.Name}}"{{if .Required}} binding:"required"{{end}}`
+{{- end}}
+}
+{{- end}}
 
 func HandleList{{.NameTitle}}({{.Name}}Service *service.{{.NameTitle}}Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -41,24 +54,21 @@ func HandleList{{.NameTitle}}({{.Name}}Service *service.{{.NameTitle}}Service) g
 
 func HandleCreate{{.NameTitle}}({{.Name}}Service *service.{{.NameTitle}}Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
-{{- if hasParamsStruct .Fields}}
-		var input repo.Create{{.NameTitle}}Params
+{{- if .Fields}}
+		var input {{.Name}}Input
 		if err := c.ShouldBindJSON(&input); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 			return
 		}
-
-		item, err := {{.Name}}Service.Create{{.NameTitle}}(c.Request.Context(), input)
-{{- else if .Fields}}
-		var input struct {
-			{{(index .Fields 0).NameTitle}} {{(index .Fields 0).GoType}} `json:"{{(index .Fields 0).Name}}" binding:"required"`
-		}
-		if err := c.ShouldBindJSON(&input); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-			return
-		}
-
-		item, err := {{.Name}}Service.Create{{.NameTitle}}(c.Request.Context(), input.{{(index .Fields 0).NameTitle}})
+{{if hasParamsStruct .Fields}}
+		item, err := {{.Name}}Service.Create{{.NameTitle}}(c.Request.Context(), repo.Create{{.NameTitle}}Params{
+{{- range .Fields}}
+			{{.NameTitle}}: {{if .Required}}*{{end}}input.{{.NameTitle}},
+{{- end}}
+		})
+{{- else}}
+		item, err := {{.Name}}Service.Create{{.NameTitle}}(c.Request.Context(), *input.{{(index .Fields 0).NameTitle}})
+{{- end}}
 {{- else}}
 		item, err := {{.Name}}Service.Create{{.NameTitle}}(c.Request.Context())
 {{- end}}
@@ -94,6 +104,8 @@ func HandleGet{{.NameTitle}}({{.Name}}Service *service.{{.NameTitle}}Service) gi
 }
 {{- if .Fields}}
 
+// HandleUpdate{{.NameTitle}} replaces every field. Optional fields missing from the
+// request are set to null.
 func HandleUpdate{{.NameTitle}}({{.Name}}Service *service.{{.NameTitle}}Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -102,14 +114,18 @@ func HandleUpdate{{.NameTitle}}({{.Name}}Service *service.{{.NameTitle}}Service)
 			return
 		}
 
-		var input repo.Update{{.NameTitle}}Params
+		var input {{.Name}}Input
 		if err := c.ShouldBindJSON(&input); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		input.ID = id
 
-		item, err := {{.Name}}Service.Update{{.NameTitle}}(c.Request.Context(), input)
+		item, err := {{.Name}}Service.Update{{.NameTitle}}(c.Request.Context(), repo.Update{{.NameTitle}}Params{
+			ID: id,
+{{- range .Fields}}
+			{{.NameTitle}}: {{if .Required}}*{{end}}input.{{.NameTitle}},
+{{- end}}
+		})
 		if err != nil {
 			if err == sql.ErrNoRows {
 				c.JSON(http.StatusNotFound, gin.H{"error": "{{.Name}} not found"})
@@ -147,7 +163,7 @@ func Register{{.NameTitle}}Routes(api *gin.RouterGroup, {{.Name}}Service *servic
 	api.GET("/{{.PluralName}}/:id", HandleGet{{.NameTitle}}({{.Name}}Service))
 	api.POST("/{{.PluralName}}", HandleCreate{{.NameTitle}}({{.Name}}Service))
 {{- if .Fields}}
-	api.PATCH("/{{.PluralName}}/:id", HandleUpdate{{.NameTitle}}({{.Name}}Service))
+	api.PUT("/{{.PluralName}}/:id", HandleUpdate{{.NameTitle}}({{.Name}}Service))
 {{- end}}
 	api.DELETE("/{{.PluralName}}/:id", HandleDelete{{.NameTitle}}({{.Name}}Service))
 }
