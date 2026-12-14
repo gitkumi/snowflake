@@ -2,6 +2,8 @@
 
 Yet another Go application generator.
 
+Read the docs at [snowflake.memomori.app](https://snowflake.memomori.app).
+
 Features:
 - Opinionated with the best practices.
 - Simplicity with batteries.
@@ -38,9 +40,7 @@ See [what `--cloud gcp` changes](docs/docs/gcp.md#what-it-changes) in a project.
 
 ## Docs
 
-Read the docs at [snowflake.memomori.app](https://snowflake.memomori.app).
-
-They live in [`docs/`](docs/index.md). [Elysium](https://elysium.memomori.app)
+The docs live in [`docs/`](docs/index.md). [Elysium](https://elysium.memomori.app)
 builds them into `site/`:
 
 ```sh

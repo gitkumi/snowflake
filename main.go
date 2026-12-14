@@ -1,3 +1,14 @@
+// Snowflake generates opinionated Go web applications.
+//
+// Create a project by answering questions:
+//
+//	snowflake new
+//
+// Or by passing flags:
+//
+//	snowflake run acme -d postgres
+//
+// Read the docs at https://snowflake.memomori.app.
 package main
 
 import (
