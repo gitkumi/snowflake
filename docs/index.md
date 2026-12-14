@@ -81,3 +81,9 @@ Your app gets only the packages that its parts need.
 
 The shape of the server comes from Mat Ryer's
 [How I write HTTP services in Go after 13 years](https://grafana.com/blog/how-i-write-http-services-in-go-after-13-years/).
+
+## License
+
+Snowflake is open source under the
+[MIT license](https://github.com/gitkumi/snowflake/blob/master/LICENSE). The code is
+[on GitHub](https://github.com/gitkumi/snowflake).
