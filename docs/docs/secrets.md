@@ -47,7 +47,3 @@ it and lets the app read it. See [Add a secret](gcp.md#add-a-secret).
 You need not do this for the app's own [settings](env.md). `infra/` keeps the
 database's connection string and the SMTP password in the secret manager too, and
 Cloud Run passes them to the app. Storage needs no key.
-
-> [!WARNING]
-> Snowflake adds no example route for secrets. Do not add one that returns them,
-> and do not log them.

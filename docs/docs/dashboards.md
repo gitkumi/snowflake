@@ -40,8 +40,3 @@ development:
 
 To reach the app from your phone or from a container, set `LISTEN_HOST=0.0.0.0`
 in `.env`. The dashboards still answer only at `localhost`.
-
-> [!CAUTION] Set ENVIRONMENT on every server
-> Set it to `production`, or to another name such as `staging`. The
-> image sets it to `production` for you. See
-> [Before you go live](go-live.md#set-the-environment).
