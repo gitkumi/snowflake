@@ -38,7 +38,9 @@ See [what `--cloud gcp` changes](docs/docs/gcp.md#what-it-changes) in a project.
 
 ## Docs
 
-The docs live in [`docs/`](docs/index.md). [Elysium](https://elysium.memomori.app)
+Read the docs at [snowflake.memomori.app](https://snowflake.memomori.app).
+
+They live in [`docs/`](docs/index.md). [Elysium](https://elysium.memomori.app)
 builds them into `site/`:
 
 ```sh

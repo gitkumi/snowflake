@@ -92,3 +92,6 @@ git tag -a "$next" -m "Release $next"
 git push "$REMOTE" "refs/tags/$next"
 
 info "pushed $next — https://github.com/gitkumi/snowflake/actions"
+
+info "deploying docs"
+make docs.deploy || die "pushed $next, but its docs did not deploy; run 'make docs.deploy'"

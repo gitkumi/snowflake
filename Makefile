@@ -37,6 +37,11 @@ build:
 .PHONY: docs
 docs:
 	npx @memomori-app/elysium build docs -o site
+	cp _headers site/_headers
+
+.PHONY: docs.deploy
+docs.deploy: docs
+	npx --yes wrangler@4.173.1 deploy
 
 .PHONY: build-all
 build-all:
