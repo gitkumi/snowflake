@@ -25,18 +25,7 @@ snowflake new
 
 # cli
 snowflake run acme -d postgres
-
-# to run on Google Cloud: adds the code for the servers and `make deploy`
-snowflake run acme -d postgres --cloud gcp
-
-# the same without a database server: SQLite in a bucket, kept there by Litestream
-snowflake run acme -d sqlite3 --cloud gcp
-
-# with your own module path
-snowflake run acme -d postgres -m github.com/you/acme
 ```
-
-See [what `--cloud gcp` changes](docs/docs/gcp.md#what-it-changes) in a project.
 
 ## Docs
 
@@ -56,8 +45,8 @@ make smoke FLAGS="-d sqlite3"  # generate a project, check it and start it
 
 ## Stack
 
-The docs list [the packages that projects use](docs/index.md#what-it-uses), and
-which part brings each one.
+The docs list [the packages that projects use](https://snowflake.memomori.app/#what-it-uses),
+and which part brings each one.
 
 ## Inspired by
 
