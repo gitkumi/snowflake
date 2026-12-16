@@ -70,17 +70,18 @@ goes through these files in `cmd/app`:
 
 ## How it starts
 
-`main.go` reads `.env`, opens each connection and passes them to `newServer`.
-If a database is down, the app stops with an error.
+`main.go` reads `.env`, opens each connection and passes them to `newServer` in
+a `deps` struct. If a database is down, the app stops with an error.
 
-`newServer` keeps the connections on the `server` struct and calls `newRouter`,
-so every route can reach them:
+The `server` struct embeds `deps`, so every route in `newRouter` can reach them:
 
 ```go
 router.GET("/health", handlers.HandleHealth(handlers.HealthDependencies{
 	DB: s.db,
 }))
 ```
+
+To add a connection, give `deps` a field and set it in `main.go`.
 
 A handler is a function that takes what it needs and returns a
 `gin.HandlerFunc`. There are no globals to set up in a test.

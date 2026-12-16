@@ -1,9 +1,7 @@
 package handlers
 
 import (
-{{- if ne .Database.String "none" }}
 	"database/sql"
-{{- end }}
 	"net/http"
 
 	"github.com/gin-gonic/gin"

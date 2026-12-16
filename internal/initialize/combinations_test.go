@@ -6,11 +6,8 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
-	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -93,15 +90,6 @@ func TestEveryCombination(t *testing.T) {
 	}
 }
 
-var majorVersion = regexp.MustCompile(`^v[0-9]+$`)
-
-// packageNames lists the packages whose name is not the last part of their path.
-var packageNames = map[string]string{
-	"github.com/wneessen/go-mail":             "mail",
-	"github.com/jackc/pgx/v5":                 "pgx",
-	"cloud.google.com/go/secretmanager/apiv1": "secretmanager",
-}
-
 // importProblems returns, for the Go files in a folder, the imports that a file
 // does not use and the packages that it uses and does not import.
 func importProblems(t *testing.T, dir string) []string {
@@ -129,11 +117,11 @@ func importProblems(t *testing.T, dir string) []string {
 		used := map[string]bool{}
 		imported := map[string]bool{}
 		for _, spec := range file.Imports {
-			importPath, err := strconv.Unquote(spec.Path.Value)
+			name, err := initialize.ImportName(spec)
 			if err != nil {
 				t.Fatal(err)
 			}
-			imported[importName(spec, importPath)] = true
+			imported[name] = true
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			selector, ok := node.(*ast.SelectorExpr)
@@ -158,20 +146,6 @@ func importProblems(t *testing.T, dir string) []string {
 	}
 	slices.Sort(problems)
 	return slices.Compact(problems)
-}
-
-func importName(spec *ast.ImportSpec, importPath string) string {
-	if spec.Name != nil {
-		return spec.Name.Name
-	}
-	if name, ok := packageNames[importPath]; ok {
-		return name
-	}
-	name := path.Base(importPath)
-	if majorVersion.MatchString(name) {
-		name = path.Base(path.Dir(importPath))
-	}
-	return name
 }
 
 // addDeclaredNames adds every name that the file declares anywhere, such as its

@@ -17,7 +17,7 @@ import (
 // Other sites may call the API, but may not read the pages.
 func TestCrossOriginRequests(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	s := &server{logger: slog.New(slog.DiscardHandler), vars: &env.Vars{}}
+	s := &server{deps: deps{logger: slog.New(slog.DiscardHandler), vars: &env.Vars{}}}
 	router := s.newRouter()
 
 	request := func(method, path string) *httptest.ResponseRecorder {

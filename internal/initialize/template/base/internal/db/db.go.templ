@@ -4,14 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-{{- if eq .Database.String "sqlite3" }}
 	"strings"
-{{- end }}
 	"time"
-{{- if ne .Database.String "none" }}
 
 	_ "{{.Database.Import}}"
-{{- end }}
 )
 
 type Config struct {

@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-{{- if ne .Database.String "none" }}
 	"database/sql"
-{{- end }}
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,23 +14,15 @@ import (
 	"time"
 
 	"{{ .Module }}/cmd/app/env"
-{{- if .SMTP }}
 	"{{ .Module }}/internal/smtp"
-{{- end }}
-{{- if .Storage }}
 	"{{ .Module }}/internal/storage"
-{{- end }}
-{{- if .HasCloud }}
 	"{{ .Module }}/internal/secrets"
-{{- end }}
-{{- if .HasJobs }}
 	"github.com/earendil-works/absurd/sdks/go/absurd"
-{{- end }}
 	"github.com/gin-gonic/gin"
 )
 
-// server holds all dependencies for the HTTP service
-type server struct {
+// deps are the connections and settings that main opens for the server.
+type deps struct {
 {{- if ne .Database.String "none" }}
 	db      *sql.DB
 {{- end }}
@@ -50,52 +40,19 @@ type server struct {
 	secrets secrets.SecretManager
 {{- end }}
 	vars    *env.Vars
-	router  *gin.Engine
 }
 
-// newServer creates a new server instance with all dependencies
-func newServer(
-{{- if ne .Database.String "none" }}
-	db *sql.DB,
-{{- end }}
-	logger *slog.Logger,
-{{- if .SMTP }}
-	mailer smtp.Mailer,
-{{- end }}
-{{- if .Storage }}
-	stor storage.Storage,
-{{- end }}
-{{- if .HasJobs }}
-	jobsClient *absurd.Client,
-{{- end }}
-{{- if .HasCloud }}
-	secretManager secrets.SecretManager,
-{{- end }}
-	vars *env.Vars,
-) *server {
-	gin.SetMode(vars.GinMode)
+// server is the HTTP service. It reaches each of its deps directly, as in s.logger.
+type server struct {
+	deps
+	router *gin.Engine
+}
 
-	s := &server{
-{{- if ne .Database.String "none" }}
-		db:            db,
-{{- end }}
-		logger:        logger,
-{{- if .SMTP }}
-		mailer:        mailer,
-{{- end }}
-{{- if .Storage }}
-		storage:       stor,
-{{- end }}
-{{- if .HasJobs }}
-		jobs:          jobsClient,
-{{- end }}
-{{- if .HasCloud }}
-		secrets:       secretManager,
-{{- end }}
-		vars:          vars,
-	}
+// newServer creates a server and sets up its routes.
+func newServer(d deps) *server {
+	gin.SetMode(d.vars.GinMode)
 
-	// Setup router with routes
+	s := &server{deps: d}
 	s.router = s.newRouter()
 
 	return s

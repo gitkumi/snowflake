@@ -12,9 +12,7 @@ import (
 	"{{ .Module }}/cmd/app/env"
 	appsql "{{ .Module }}/cmd/app/sql"
 	"{{ .Module }}/internal/db"
-{{- if .HasJobs }}
 	"{{ .Module }}/internal/jobs"
-{{- end }}
 
 	"github.com/joho/godotenv"
 	"github.com/pressly/goose/v3"

@@ -1,9 +1,7 @@
 package main
 
 import (
-{{- if or (ne .Database.String "none") .Storage .HasCloud }}
 	"context"
-{{- end }}
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,21 +11,11 @@ import (
 	"{{ .Module }}/cmd/app/env"
 	"github.com/joho/godotenv"
 	"github.com/lmittmann/tint"
-{{- if ne .Database.String "none" }}
 	"{{ .Module }}/internal/db"
-{{- end }}
-{{- if .SMTP }}
 	"{{ .Module }}/internal/smtp"
-{{- end }}
-{{- if .Storage }}
 	"{{ .Module }}/internal/storage"
-{{- end }}
-{{- if .HasJobs }}
 	"{{ .Module }}/internal/jobs"
-{{- end }}
-{{- if .HasCloud }}
 	"{{ .Module }}/internal/secrets"
-{{- end }}
 )
 
 func main() {
@@ -150,25 +138,25 @@ func run() error {
 	jobs.Register(jobsClient)
 {{- end }}
 
-	srv := newServer(
+	srv := newServer(deps{
 {{- if ne .Database.String "none" }}
-		database,
+		db:      database,
 {{- end }}
-		logger,
+		logger:  logger,
 {{- if .SMTP }}
-		mailer,
+		mailer:  mailer,
 {{- end }}
 {{- if .Storage }}
-		stor,
+		storage: stor,
 {{- end }}
 {{- if .HasJobs }}
-		jobsClient,
+		jobs:    jobsClient,
 {{- end }}
 {{- if .HasCloud }}
-		secretManager,
+		secrets: secretManager,
 {{- end }}
-		vars,
-	)
+		vars:    vars,
+	})
 
 {{- if .HasDevRoutes }}
 

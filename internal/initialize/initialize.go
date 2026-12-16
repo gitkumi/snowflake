@@ -167,8 +167,16 @@ func createFiles(project *Project, outputPath string, templateFiles fs.FS,
 			return err
 		}
 
+		outputFilePath := strings.TrimSuffix(targetPath, ".templ")
+		if filepath.Ext(outputFilePath) == ".go" {
+			processedContent, err = removeUnusedImports(outputFilePath, processedContent)
+			if err != nil {
+				return fmt.Errorf("template %s does not give valid Go: %w", templateFileName, err)
+			}
+		}
+
 		files = append(files, outputFile{
-			path:    strings.TrimSuffix(targetPath, ".templ"),
+			path:    outputFilePath,
 			content: processedContent,
 		})
 		// A fresh clone copies .env.example to .env, so the two start the same.

@@ -4,13 +4,9 @@ import (
 	"log/slog"
 	"time"
 	"net/http"
-{{- if .Templ }}
 	"{{ .Module }}/internal/html"
-{{- end }}
 	"{{ .Module }}/cmd/app/handlers"
-{{- if .HasDatabase }}
 	"{{ .Module }}/cmd/app/repo"
-{{- end }}
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 )

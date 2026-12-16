@@ -54,6 +54,8 @@ Snowflake uses `.templ` as its own template suffix, which gets stripped to produ
 ## Generated code
 
 - Import by `{{ .Module }}`, not `{{ .Name }}`: `--module` can make them differ.
+- List every import a Go template may need, without conditions. `imports.go` drops the ones the output does not use. If a package's name is not the last part of its path, add it to `packageNames` there.
+- What the server needs goes in `deps` in `server.go.templ`, and `main.go.templ` sets it.
 - Pick between a real service and its stand-in with `vars.IsLocal()`, and add the settings the real one needs to `Validate` in `env.go.templ`.
 - Mount dev pages under the `/dev` group in `main.go.templ`, which `localOnly` guards. They have no login.
 - Render pages with `html.Render`.
