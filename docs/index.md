@@ -1,8 +1,6 @@
 ---
 title: Snowflake
 nav: Overview
-template: top
-start: docs/install
 description: Yet another Go application generator.
 ---
 
