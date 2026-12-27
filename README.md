@@ -2,7 +2,7 @@
 
 Yet another Go application generator.
 
-Read the docs at [snowflake.memomori.app](https://snowflake.memomori.app).
+Read the docs at [snowflake.zerousers.com](https://snowflake.zerousers.com).
 
 Features:
 - Opinionated with the best practices.
@@ -29,7 +29,7 @@ snowflake run acme -d postgres
 
 ## Docs
 
-The docs live in [`docs/`](docs/index.md). [Elysium](https://elysium.memomori.app)
+The docs live in [`docs/`](docs/index.md). [Elysium](https://elysium.zerousers.com)
 builds them into `site/`:
 
 ```sh
@@ -45,7 +45,7 @@ make smoke FLAGS="-d sqlite3"  # generate a project, check it and start it
 
 ## Stack
 
-The docs list [the packages that projects use](https://snowflake.memomori.app/#what-it-uses),
+The docs list [the packages that projects use](https://snowflake.zerousers.com/#what-it-uses),
 and which part brings each one.
 
 ## Inspired by

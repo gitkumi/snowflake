@@ -37,11 +37,11 @@ build:
 .PHONY: docs
 docs:
 	npx @memomori-app/elysium build docs -o site
-	cp _headers site/_headers
 
+# gitkumi/zerousers builds the docs from this repo's master on GitHub
 .PHONY: docs.deploy
-docs.deploy: docs
-	npx --yes wrangler@4.173.1 deploy
+docs.deploy:
+	npx --yes vercel@50.22.1 redeploy zerousers.com --scope takumi-itos-projects
 
 .PHONY: build-all
 build-all:

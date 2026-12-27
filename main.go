@@ -8,7 +8,7 @@
 //
 //	snowflake run acme -d postgres
 //
-// Read the docs at https://snowflake.memomori.app.
+// Read the docs at https://snowflake.zerousers.com.
 package main
 
 import (
